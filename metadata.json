@@ -1,0 +1,6 @@
+{
+  "name": "YAS",
+  "description": "Native Android YAS environment manager UI built with Jetpack Compose and Material 3.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

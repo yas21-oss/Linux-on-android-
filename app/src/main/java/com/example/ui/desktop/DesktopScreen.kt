@@ -1,0 +1,740 @@
+package com.example.ui.desktop
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.net.http.SslError
+import android.os.Build
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.R
+import com.example.logging.AppLogger
+import com.example.ui.components.CyberButton
+import com.example.ui.components.CyberButtonStyle
+import com.example.ui.components.CyberCard
+import com.example.ui.components.CyberCutShape
+import com.example.ui.components.GlitchTitle
+import com.example.ui.components.MissingProotBinaryCard
+import com.example.ui.components.performLightHaptic
+import com.example.ui.theme.JetBrainsMonoFontFamily
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DesktopScreen(
+  environmentId: String,
+  onNavigateBack: () -> Unit,
+  onOpenAbout: () -> Unit = {},
+  modifier: Modifier = Modifier,
+  viewModel: DesktopViewModel = viewModel(),
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val view = LocalView.current
+
+  LaunchedEffect(environmentId) { viewModel.bindEnvironment(environmentId) }
+
+  DisposableEffect(uiState.isFullscreen, view) {
+    val window = (view.context as? Activity)?.window
+    val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+    if (controller != null) {
+      controller.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      if (uiState.isFullscreen) {
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+      } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+      }
+    }
+    onDispose { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+  }
+
+  Box(modifier = modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+      AnimatedVisibility(
+        visible = !uiState.isFullscreen,
+        enter = fadeIn() + slideInVertically(),
+        exit = fadeOut() + slideOutVertically(),
+      ) {
+        Column {
+          TopAppBar(
+            windowInsets =
+              WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            navigationIcon = {
+              IconButton(
+                onClick = {
+                  performLightHaptic(view)
+                  onNavigateBack()
+                },
+                modifier = Modifier.testTag("desktop_back_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                  contentDescription = stringResource(R.string.cd_back),
+                )
+              }
+            },
+            title = {
+              Column {
+                GlitchTitle(
+                  text = uiState.environmentName,
+                  style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                  text = uiState.statusLabel.uppercase(),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.primary,
+                )
+              }
+            },
+            actions = {
+              CyberButton(
+                onClick = { viewModel.toggleFullscreen() },
+                style = CyberButtonStyle.TONAL,
+                cutSize = 8.dp,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.padding(end = 8.dp).testTag("desktop_fullscreen_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Fullscreen,
+                  contentDescription = stringResource(R.string.cd_fullscreen),
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(text = stringResource(R.string.desktop_fullscreen))
+              }
+            },
+            colors =
+              TopAppBarDefaults.topAppBarColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                titleContentColor = MaterialTheme.colorScheme.onSurface,
+              ),
+          )
+          HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        }
+      }
+
+      val viewportModifier =
+        Modifier.weight(1f)
+          .fillMaxWidth()
+          .then(
+            if (uiState.isFullscreen) Modifier
+            else
+              Modifier.windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+              )
+          )
+
+      val missingBinaries = uiState.missingBinaries
+      val errorMsg = uiState.errorMessage
+      when {
+        missingBinaries != null -> {
+          Box(
+            modifier = viewportModifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            MissingProotBinaryCard(
+              status = missingBinaries,
+              onRecheck = { viewModel.retryLaunch() },
+              onOpenAbout = onOpenAbout,
+              modifier = Modifier.widthIn(max = 560.dp),
+            )
+          }
+        }
+
+        uiState.isLaunching -> {
+          Box(
+            modifier = viewportModifier.padding(24.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            CyberCard(
+              modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth().testTag("desktop_launching_card"),
+              cutSize = 14.dp,
+              highlighted = true,
+            ) {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                Text(
+                  text = "Starting XFCE / TigerVNC / noVNC",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  textAlign = TextAlign.Center,
+                )
+                Text(
+                  text = uiState.launchProgress,
+                  style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = TextAlign.Center,
+                )
+              }
+            }
+          }
+        }
+
+        errorMsg != null -> {
+          Box(
+            modifier = viewportModifier.padding(24.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            CyberCard(
+              modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().testTag("desktop_error_card"),
+              cutSize = 14.dp,
+              borderColor = MaterialTheme.colorScheme.error,
+              accentColor = MaterialTheme.colorScheme.error,
+            ) {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Icon(
+                  imageVector = Icons.Outlined.ErrorOutline,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.error,
+                  modifier = Modifier.size(30.dp),
+                )
+                Text(
+                  text = "Desktop Launch Failed",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.error,
+                )
+                Text(
+                  text = errorMsg,
+                  style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  textAlign = TextAlign.Center,
+                )
+                CyberButton(
+                  onClick = { viewModel.retryLaunch() },
+                  style = CyberButtonStyle.TONAL,
+                  modifier = Modifier.testTag("desktop_retry_launch_button"),
+                ) {
+                  Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(text = "Retry Launch")
+                }
+              }
+            }
+          }
+        }
+
+        else -> {
+          DesktopWebView(
+            url = uiState.url,
+            environmentName = uiState.environmentName,
+            hardwareAcceleration = uiState.hardwareAcceleration,
+            touchModeLabel = uiState.touchModeLabel,
+            reloadNonce = uiState.reloadNonce,
+            keyboardTriggerNonce = uiState.keyboardTriggerNonce,
+            onReconnect = { viewModel.retryLaunch() },
+            modifier = viewportModifier.testTag("desktop_webview"),
+          )
+        }
+      }
+
+      AnimatedVisibility(
+        visible = !uiState.isFullscreen,
+        enter = fadeIn(),
+        exit = fadeOut(),
+      ) {
+        Surface(
+          color = MaterialTheme.colorScheme.surface,
+          modifier =
+            Modifier.fillMaxWidth()
+              .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(
+                  WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal
+                )
+              ),
+        ) {
+          Column {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              AssistChip(
+                onClick = {
+                  performLightHaptic(view)
+                  viewModel.toggleVirtualKeyboard()
+                },
+                shape = CyberCutShape(6.dp),
+                label = { Text(stringResource(R.string.desktop_action_keyboard)) },
+                leadingIcon = {
+                  Icon(
+                    imageVector = Icons.Outlined.Keyboard,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                  )
+                },
+                modifier = Modifier.testTag("desktop_keyboard_button"),
+              )
+              AssistChip(
+                onClick = {
+                  performLightHaptic(view)
+                  viewModel.toggleTouchMode()
+                },
+                shape = CyberCutShape(6.dp),
+                label = { Text(uiState.touchModeLabel) },
+                leadingIcon = {
+                  Icon(
+                    imageVector = Icons.Outlined.TouchApp,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                  )
+                },
+                modifier = Modifier.testTag("desktop_touch_button"),
+              )
+              Spacer(modifier = Modifier.weight(1f))
+              IconButton(
+                onClick = {
+                  performLightHaptic(view)
+                  viewModel.reloadDesktop()
+                },
+                modifier = Modifier.testTag("desktop_reload_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Outlined.Refresh,
+                  contentDescription = stringResource(R.string.desktop_action_reload),
+                )
+              }
+              IconButton(
+                onClick = {
+                  performLightHaptic(view)
+                  viewModel.disconnectSession()
+                },
+                modifier = Modifier.testTag("desktop_disconnect_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Outlined.PowerSettingsNew,
+                  contentDescription = stringResource(R.string.desktop_action_disconnect),
+                  tint = MaterialTheme.colorScheme.error,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+    AnimatedVisibility(
+      visible = uiState.isFullscreen,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp),
+    ) {
+      SmallFloatingActionButton(
+        onClick = {
+          performLightHaptic(view)
+          viewModel.exitFullscreen()
+        },
+        shape = CyberCutShape(8.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+        contentColor = MaterialTheme.colorScheme.primary,
+        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 4.dp),
+        modifier = Modifier.testTag("desktop_exit_fullscreen_pill"),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.FullscreenExit,
+            contentDescription = stringResource(R.string.cd_exit_fullscreen),
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = stringResource(R.string.desktop_exit_fullscreen),
+            style = MaterialTheme.typography.labelMedium,
+          )
+        }
+      }
+    }
+  }
+}
+
+private class WebViewHolder {
+  var instance: WebView? = null
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun DesktopWebView(
+  url: String,
+  environmentName: String,
+  hardwareAcceleration: Boolean,
+  touchModeLabel: String,
+  reloadNonce: Int,
+  keyboardTriggerNonce: Int,
+  onReconnect: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val isStandby = url.isBlank() || url.equals("about:blank", ignoreCase = true)
+  if (isStandby) {
+    DesktopStandbyViewport(
+      environmentName = environmentName,
+      url = url.ifBlank { "about:blank" },
+      onReconnect = onReconnect,
+      modifier = modifier,
+    )
+    return
+  }
+
+  var rendererCrashed by rememberSaveable(url) { mutableStateOf(false) }
+  var webViewKey by remember { mutableIntStateOf(0) }
+  var lastReloadNonce by remember { mutableIntStateOf(reloadNonce) }
+  var lastKeyboardNonce by remember { mutableIntStateOf(keyboardTriggerNonce) }
+  val webViewHolder = remember { WebViewHolder() }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val canvasColor = MaterialTheme.colorScheme.background.toArgb()
+
+  LaunchedEffect(reloadNonce) {
+    if (reloadNonce != lastReloadNonce) {
+      lastReloadNonce = reloadNonce
+      webViewHolder.instance?.reload()
+    }
+  }
+
+  LaunchedEffect(keyboardTriggerNonce) {
+    if (keyboardTriggerNonce != lastKeyboardNonce) {
+      lastKeyboardNonce = keyboardTriggerNonce
+      webViewHolder.instance?.let { wv ->
+        wv.requestFocus()
+        val imm =
+          wv.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(wv, InputMethodManager.SHOW_IMPLICIT)
+      }
+    }
+  }
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_RESUME -> webViewHolder.instance?.onResume()
+        Lifecycle.Event.ON_PAUSE -> webViewHolder.instance?.onPause()
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  if (rendererCrashed) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.padding(24.dp),
+      ) {
+        Text(
+          text = "Desktop renderer stopped",
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+          text = "The WebView renderer process exited in this environment. Tap below to reload.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+        CyberButton(
+          onClick = {
+            rendererCrashed = false
+            webViewKey++
+          },
+          style = CyberButtonStyle.TONAL,
+          modifier = Modifier.testTag("desktop_retry_webview_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Refresh,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(text = "Retry WebView")
+        }
+      }
+    }
+  } else {
+    key(webViewKey) {
+      AndroidView(
+        modifier = modifier,
+        factory = { context ->
+          WebView(context).apply {
+            layoutParams =
+              ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+              )
+            setBackgroundColor(canvasColor)
+            setLayerType(
+              if (hardwareAcceleration) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE,
+              null,
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+              settings.safeBrowsingEnabled = false
+            }
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            webViewClient =
+              object : WebViewClient() {
+                override fun onReceivedError(
+                  view: WebView?,
+                  request: WebResourceRequest?,
+                  error: WebResourceError?,
+                ) {
+                  AppLogger.error(
+                    "WebView",
+                    "WebView resource error code=${error?.errorCode}, description=${error?.description}, mainFrame=${request?.isForMainFrame}, url=${request?.url}",
+                  )
+                  super.onReceivedError(view, request, error)
+                }
+
+                override fun onReceivedHttpError(
+                  view: WebView?,
+                  request: WebResourceRequest?,
+                  errorResponse: WebResourceResponse?,
+                ) {
+                  AppLogger.warn(
+                    "WebView",
+                    "WebView HTTP error status=${errorResponse?.statusCode}, reason=${errorResponse?.reasonPhrase}, mainFrame=${request?.isForMainFrame}, url=${request?.url}",
+                  )
+                  super.onReceivedHttpError(view, request, errorResponse)
+                }
+
+                override fun onReceivedSslError(
+                  view: WebView?,
+                  handler: SslErrorHandler?,
+                  error: SslError?,
+                ) {
+                  AppLogger.error(
+                    "WebView",
+                    "WebView SSL error primaryError=${error?.primaryError}, url=${error?.url}",
+                  )
+                  handler?.cancel()
+                }
+
+                override fun onRenderProcessGone(
+                  view: WebView?,
+                  detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    AppLogger.error(
+                      "WebView",
+                      "Render process gone: didCrash=${detail?.didCrash()}, priority=${detail?.rendererPriorityAtExit()}",
+                    )
+                    view?.let { crashedView ->
+                      if (webViewHolder.instance === crashedView) {
+                        webViewHolder.instance = null
+                      }
+                      safelyDestroyWebView(crashedView, detachFromParent = true)
+                    }
+                    rendererCrashed = true
+                    return true
+                  }
+                  return super.onRenderProcessGone(view, detail)
+                }
+              }
+            tag = url
+            webViewHolder.instance = this
+            post {
+              if (getTag(R.id.webview_destroyed_tag) != true) {
+                loadUrl(url)
+              }
+            }
+          }
+        },
+        update = { webView ->
+          webView.setLayerType(
+            if (hardwareAcceleration) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_SOFTWARE,
+            null,
+          )
+          val dragMode = touchModeLabel == "Direct Touch"
+          webView.evaluateJavascript(
+            "window.__yasTouchMode='${if (dragMode) "direct" else "trackpad"}';",
+            null,
+          )
+          if (webView.getTag(R.id.webview_destroyed_tag) != true && webView.tag != url) {
+            webView.tag = url
+            webView.loadUrl(url)
+          }
+        },
+        onRelease = { webView ->
+          if (webViewHolder.instance === webView) {
+            webViewHolder.instance = null
+          }
+          safelyDestroyWebView(webView, detachFromParent = false)
+        },
+      )
+    }
+  }
+}
+
+@Composable
+private fun DesktopStandbyViewport(
+  environmentName: String,
+  url: String,
+  onReconnect: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier.padding(24.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    CyberCard(
+      modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+      cutSize = 14.dp,
+      highlighted = true,
+    ) {
+      Column(
+        modifier = Modifier.padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Surface(
+          shape = CyberCutShape(10.dp),
+          color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+          modifier = Modifier.size(56.dp),
+        ) {
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = Icons.Outlined.DesktopWindows,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(28.dp),
+            )
+          }
+        }
+
+        Text(
+          text = stringResource(R.string.desktop_standby_title),
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+          textAlign = TextAlign.Center,
+        )
+
+        Text(
+          text = stringResource(R.string.desktop_standby_subtitle, environmentName, url),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+
+        CyberButton(
+          onClick = onReconnect,
+          style = CyberButtonStyle.TONAL,
+          modifier = Modifier.testTag("desktop_reconnect_button"),
+        ) {
+          Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(text = "Start XFCE / noVNC")
+        }
+      }
+    }
+  }
+}
+
+private fun safelyDestroyWebView(webView: WebView, detachFromParent: Boolean) {
+  if (webView.getTag(R.id.webview_destroyed_tag) == true) return
+  webView.setTag(R.id.webview_destroyed_tag, true)
+  webView.stopLoading()
+  webView.webViewClient = WebViewClient()
+  if (detachFromParent) {
+    (webView.parent as? ViewGroup)?.removeView(webView)
+  }
+  webView.destroy()
+}

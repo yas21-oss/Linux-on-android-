@@ -1,0 +1,90 @@
+{
+  "entities": {
+    "CloudEnvironment": {
+      "title": "CloudEnvironment",
+      "description": "Synced Linux container profile and settings owned by an authenticated user. Never stores passwords.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching request.auth.uid."
+        },
+        "name": {
+          "type": "string",
+          "description": "Sanitized environment alias (1-32 chars)."
+        },
+        "distroId": {
+          "type": "string",
+          "enum": ["ubuntu", "alpine", "debian", "kali"],
+          "description": "Distribution identifier."
+        },
+        "desktopName": {
+          "type": "string",
+          "enum": ["NONE", "XFCE"],
+          "description": "Configured desktop environment."
+        },
+        "username": {
+          "type": "string",
+          "description": "Sanitized Linux username (1-31 chars)."
+        },
+        "hostname": {
+          "type": "string",
+          "description": "Sanitized Linux hostname (1-63 chars)."
+        },
+        "extraPackages": {
+          "type": "array",
+          "description": "Selected initial packages (up to 20 items)."
+        },
+        "dnsServers": {
+          "type": "string",
+          "description": "Comma-separated DNS servers."
+        },
+        "desktopResolution": {
+          "type": "string",
+          "enum": ["RES_1280X720", "RES_1600X900", "RES_1920X1080", "AUTO"],
+          "description": "Preferred desktop VNC resolution preset."
+        },
+        "startupCommand": {
+          "type": "string",
+          "description": "Optional non-secret startup command (max 500 chars)."
+        },
+        "autoOpenOnStart": {
+          "type": "string",
+          "enum": ["TERMINAL", "DESKTOP", "NOTHING"],
+          "description": "Screen opened automatically after starting the container."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on mutation."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "distroId",
+        "desktopName",
+        "username",
+        "hostname",
+        "extraPackages",
+        "dnsServers",
+        "desktopResolution",
+        "startupCommand",
+        "autoOpenOnStart",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/environments/{envId}": {
+      "schema": { "$ref": "#/entities/CloudEnvironment" },
+      "description": "User-scoped Linux container environment profiles synced across devices."
+    }
+  }
+}

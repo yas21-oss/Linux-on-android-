@@ -1,0 +1,201 @@
+package com.example.runtime
+
+import android.system.Os
+import com.example.data.EnvironmentRepository
+import com.example.model.EnvironmentSettings
+import com.example.model.LinuxEnvironment
+import java.io.File
+
+data class ProotLaunchSpec(
+  val executable: String,
+  val argv: List<String>,
+  val envMap: Map<String, String>,
+  val workingDir: File,
+  val rootfsDir: File,
+  val libStageDir: File,
+  val homeInGuest: String,
+  val resolvedShell: String,
+) {
+  fun envArray(): Array<String> = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
+}
+
+object ProotCommandBuilder {
+  fun resolveContainerShell(rootfsDir: File, preferredShell: String): String {
+    val sanitizedPreferred = Sanitizer.sanitizeShellPath(preferredShell)
+    val candidates =
+      listOf(
+          sanitizedPreferred,
+          "/bin/bash",
+          "/usr/bin/bash",
+          "/bin/sh",
+          "/usr/bin/sh",
+          "/bin/ash",
+          "/bin/busybox",
+        )
+        .distinct()
+    for (candidate in candidates) {
+      val hostFile = File(rootfsDir, candidate.trimStart('/'))
+      if (hostFile.exists()) {
+        return candidate
+      }
+    }
+    throw IllegalStateException("No shell binary found inside rootfs (${rootfsDir.absolutePath})")
+  }
+
+  fun prepareEnvironmentFiles(
+    repo: EnvironmentRepository,
+    env: LinuxEnvironment,
+    settings: EnvironmentSettings,
+  ) {
+    val safeId = Sanitizer.sanitizeEnvironmentId(env.id)
+    val rootfs = repo.rootfsDir(safeId)
+    val envBase = rootfs.parentFile ?: error("Missing environment directory")
+    File(envBase, "tmp").mkdirs()
+    File(envBase, "shm").mkdirs()
+    File(envBase, "pids").mkdirs()
+    File(envBase, "lib-stage").mkdirs()
+
+    val etcDir = Sanitizer.resolveSafeChild(rootfs, "etc").apply { mkdirs() }
+    val dnsServers = Sanitizer.sanitizeDnsServers(settings.dnsServers)
+    val resolv = Sanitizer.resolveSafeChild(rootfs, "etc/resolv.conf")
+    if (resolv.exists()) resolv.delete()
+    resolv.writeText(dnsServers.joinToString("\n", postfix = "\n") { "nameserver $it" })
+
+    val safeHost = Sanitizer.sanitizeHostname(env.hostname)
+    Sanitizer.resolveSafeChild(rootfs, "etc/hostname").writeText("$safeHost\n")
+    val hosts = Sanitizer.resolveSafeChild(rootfs, "etc/hosts")
+    if (!hosts.exists()) {
+      hosts.writeText("127.0.0.1\tlocalhost $safeHost\n::1\tlocalhost\n")
+    }
+
+    val safeUser = Sanitizer.sanitizeUnixUsername(env.username)
+    Sanitizer.resolveSafeChild(rootfs, "root").mkdirs()
+    Sanitizer.resolveSafeChild(rootfs, "home/$safeUser").mkdirs()
+    etcDir.mkdirs()
+  }
+
+  /**
+   * Creates a runtime library staging directory containing `libtalloc.so.2 -> <nativeLibDir>/libtalloc.so`
+   * and `libandroid-shmem.so -> <nativeLibDir>/libandroid-shmem.so` so PRoot loads cleanly via
+   * `LD_LIBRARY_PATH` without requiring `patchelf`.
+   */
+  fun ensureLibraryStagingDir(envBase: File, binaryStatus: ProotBinaryStatus.Ready): File {
+    val libStageDir = File(envBase, "lib-stage").apply { mkdirs() }
+    ensureSymlink(
+      target = binaryStatus.tallocLibrary,
+      linkFile = File(libStageDir, "libtalloc.so.2"),
+    )
+    ensureSymlink(
+      target = binaryStatus.shmemLibrary,
+      linkFile = File(libStageDir, "libandroid-shmem.so"),
+    )
+    return libStageDir
+  }
+
+  private fun ensureSymlink(target: File, linkFile: File) {
+    val existingTarget = runCatching { Os.readlink(linkFile.absolutePath) }.getOrNull()
+    if (existingTarget == target.absolutePath && linkFile.exists()) {
+      return
+    }
+    if (linkFile.exists() || existingTarget != null) {
+      linkFile.delete()
+    }
+    runCatching { Os.symlink(target.absolutePath, linkFile.absolutePath) }
+    if (!linkFile.exists()) {
+      runCatching {
+        java.nio.file.Files.createSymbolicLink(linkFile.toPath(), target.toPath())
+      }
+    }
+    if (!linkFile.exists() && target.exists() && target.isFile) {
+      target.copyTo(linkFile, overwrite = true)
+    }
+  }
+
+  fun buildSpec(
+    repo: EnvironmentRepository,
+    binaryStatus: ProotBinaryStatus.Ready,
+    env: LinuxEnvironment,
+    settings: EnvironmentSettings,
+    preferredShell: String,
+    guestCommand: List<String>? = null,
+    displayPort: Int? = null,
+  ): ProotLaunchSpec {
+    val safeId = Sanitizer.sanitizeEnvironmentId(env.id)
+    prepareEnvironmentFiles(repo, env, settings)
+
+    val rootfs = repo.rootfsDir(safeId)
+    val envBase = rootfs.parentFile ?: error("Missing environment directory")
+    val tmpDir = File(envBase, "tmp").apply { mkdirs() }
+    val shmDir = File(envBase, "shm").apply { mkdirs() }
+    val pidsDir = File(envBase, "pids").apply { mkdirs() }
+    val libStageDir = ensureLibraryStagingDir(envBase, binaryStatus)
+
+    val safeUser = Sanitizer.sanitizeUnixUsername(env.username)
+    val safeHost = Sanitizer.sanitizeHostname(env.hostname)
+    val homeInGuest = if (safeUser == "root") "/root" else "/home/$safeUser"
+    val shell = resolveContainerShell(rootfs, preferredShell)
+
+    val targetCmd =
+      guestCommand
+        ?: listOf(shell, "-l")
+
+    val argv =
+      buildList {
+        add(binaryStatus.prootBinary.absolutePath)
+        add("--kill-on-exit")
+        add("-0")
+        add("-r")
+        add(rootfs.absolutePath)
+        add("-w")
+        add(homeInGuest)
+        add("-b")
+        add("/dev")
+        add("-b")
+        add("/dev/urandom:/dev/random")
+        add("-b")
+        add("/proc")
+        add("-b")
+        add("/sys")
+        add("-b")
+        add("${tmpDir.absolutePath}:/tmp")
+        add("-b")
+        add("${shmDir.absolutePath}:/dev/shm")
+        add("-b")
+        add("${pidsDir.absolutePath}:/run/yas-pids")
+        addAll(targetCmd)
+      }
+
+    val envMap =
+      linkedMapOf(
+        "PROOT_LOADER" to binaryStatus.prootLoaderBinary.absolutePath,
+        "PROOT_TMP_DIR" to tmpDir.absolutePath,
+        "PROOT_NO_SECCOMP" to "1",
+        "LD_LIBRARY_PATH" to libStageDir.absolutePath,
+        "HOME" to homeInGuest,
+        "USER" to safeUser,
+        "LOGNAME" to safeUser,
+        "HOSTNAME" to safeHost,
+        "TERM" to "xterm-256color",
+        "COLORTERM" to "truecolor",
+        "LANG" to "C.UTF-8",
+        "LC_ALL" to "C.UTF-8",
+        "SHELL" to shell,
+        "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "TMPDIR" to "/tmp",
+      )
+    if (displayPort != null) {
+      envMap["DISPLAY"] = ":$displayPort"
+    }
+
+    return ProotLaunchSpec(
+      executable = binaryStatus.prootBinary.absolutePath,
+      argv = argv,
+      envMap = envMap,
+      workingDir = rootfs,
+      rootfsDir = rootfs,
+      libStageDir = libStageDir,
+      homeInGuest = homeInGuest,
+      resolvedShell = shell,
+    )
+  }
+}

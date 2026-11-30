@@ -1,0 +1,108 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCloudEnvironment(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 32 &&
+             data.distroId is string && data.distroId in ['ubuntu', 'alpine', 'debian', 'kali'] &&
+             data.desktopName is string && data.desktopName in ['NONE', 'XFCE'] &&
+             data.username is string && data.username.size() >= 1 && data.username.size() <= 31 &&
+             data.hostname is string && data.hostname.size() >= 1 && data.hostname.size() <= 63 &&
+             data.extraPackages is list && data.extraPackages.size() <= 20 &&
+             (data.extraPackages.size() == 0 || (data.extraPackages[0] is string && data.extraPackages[0].size() <= 64)) &&
+             data.dnsServers is string && data.dnsServers.size() >= 1 && data.dnsServers.size() <= 120 &&
+             data.desktopResolution is string && data.desktopResolution in ['RES_1280X720', 'RES_1600X900', 'RES_1920X1080', 'AUTO'] &&
+             data.startupCommand is string && data.startupCommand.size() <= 500 &&
+             data.autoOpenOnStart is string && data.autoOpenOnStart in ['TERMINAL', 'DESKTOP', 'NOTHING'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/environments/{envId} {
+      allow get: if isOwner(userId) && isValidId(envId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(envId) &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll([
+                         'userId',
+                         'name',
+                         'distroId',
+                         'desktopName',
+                         'username',
+                         'hostname',
+                         'extraPackages',
+                         'dnsServers',
+                         'desktopResolution',
+                         'startupCommand',
+                         'autoOpenOnStart',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId',
+                         'name',
+                         'distroId',
+                         'desktopName',
+                         'username',
+                         'hostname',
+                         'extraPackages',
+                         'dnsServers',
+                         'desktopResolution',
+                         'startupCommand',
+                         'autoOpenOnStart',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       isValidCloudEnvironment(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(envId) &&
+                       isValidCloudEnvironment(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name',
+                         'distroId',
+                         'desktopName',
+                         'username',
+                         'hostname',
+                         'extraPackages',
+                         'dnsServers',
+                         'desktopResolution',
+                         'startupCommand',
+                         'autoOpenOnStart',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(envId);
+    }
+  }
+}
