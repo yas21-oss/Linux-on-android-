@@ -80,7 +80,7 @@ class CloudEnvironmentSyncRepository(
 
   private fun requireUserId(): String =
     auth.currentUser?.uid
-      ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+      ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
 
   fun observeEnvironments(userId: String): Flow<List<CloudEnvironment>> = flow {
     require(userId.isNotBlank()) { "Authenticated userId required" }

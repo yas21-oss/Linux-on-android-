@@ -41,7 +41,7 @@ class EnvironmentManagerRobolectricTest {
     repo.environments.value.forEach { repo.delete(it.id) }
   }
 
-  private fun setAuthenticatedContent(onSignOut: () -> Unit = {}) {
+  private fun setAuthenticatedContent(onSignOut: (() -> Unit)? = null) {
     composeTestRule.setContent {
       val context = LocalContext.current
       val settingsVm: SettingsViewModel = viewModel(factory = SettingsViewModel.factory(context))
@@ -191,25 +191,42 @@ class EnvironmentManagerRobolectricTest {
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp-xxhdpi")
-class AuthGateRobolectricTest {
+class StartupWorkspaceRobolectricTest {
 
   @get:Rule val composeTestRule = createAndroidComposeRule<MainActivity>()
 
   @Test
-  fun `unauthenticated startup gates behind Google Sign-In AuthScreen and allows About navigation`() {
+  fun `startup opens HomeScreen directly without Google Sign-In gate and allows About navigation`() {
     composeTestRule.waitUntil(5_000L) {
       composeTestRule
-        .onAllNodesWithTag("auth_google_sign_in_button")
+        .onAllNodesWithTag("home_empty_state")
         .fetchSemanticsNodes()
         .isNotEmpty()
     }
-    composeTestRule.onNodeWithTag("auth_google_sign_in_button").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("auth_about_button").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("home_empty_state").assertIsDisplayed()
+    assertTrue(
+      composeTestRule
+        .onAllNodesWithTag("auth_google_sign_in_button")
+        .fetchSemanticsNodes()
+        .isEmpty()
+    )
+
+    composeTestRule.onNodeWithTag("bottom_nav_settings").performClick()
+    composeTestRule.waitUntil(5_000L) {
+      composeTestRule.onAllNodesWithTag("settings_about_button").fetchSemanticsNodes().isNotEmpty()
+    }
+    assertTrue(
+      composeTestRule
+        .onAllNodesWithTag("settings_sign_out_button")
+        .fetchSemanticsNodes()
+        .isEmpty()
+    )
+    composeTestRule.onNodeWithTag("settings_about_button").performScrollTo().performClick()
 
     composeTestRule.waitUntil(5_000L) {
       composeTestRule.onAllNodesWithTag("about_back_button").fetchSemanticsNodes().isNotEmpty()
     }
     composeTestRule.onNodeWithTag("about_back_button").performClick()
-    composeTestRule.onNodeWithTag("auth_google_sign_in_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("settings_about_button").performScrollTo().assertIsDisplayed()
   }
 }

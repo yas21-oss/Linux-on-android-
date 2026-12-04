@@ -29,13 +29,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
@@ -47,14 +45,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.example.firebase.authStateFlow
-import com.example.firebase.signOutUser
 import com.example.logging.AppLogger
 import com.example.navigation.BottomNavTab
 import com.example.navigation.LinuxBoxRoutes
 import com.example.ui.about.AboutScreen
 import com.example.ui.ai.AiAssistantScreen
-import com.example.ui.auth.AuthScreen
 import com.example.ui.components.performLightHaptic
 import com.example.ui.create.CreateEnvironmentScreen
 import com.example.ui.desktop.DesktopScreen
@@ -68,12 +63,13 @@ import com.example.ui.terminal.TerminalScreen
 import com.example.ui.theme.LinuxBoxTheme
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
-
-private const val ROUTE_AUTH = "auth"
 
 @Composable
 fun LinuxBoxApp(windowSizeClass: WindowSizeClass) {
@@ -94,7 +90,14 @@ fun LinuxBoxApp(windowSizeClass: WindowSizeClass) {
       if (isFirebaseReady) {
         val auth = withContext(Dispatchers.IO) { Firebase.auth }
         value = auth.currentUser
-        auth.authStateFlow().collect { user -> value = user }
+        callbackFlow {
+            val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+              trySend(firebaseAuth.currentUser)
+            }
+            auth.addAuthStateListener(listener)
+            awaitClose { auth.removeAuthStateListener(listener) }
+          }
+          .collect { user -> value = user }
       } else {
         value = null
       }
@@ -106,44 +109,20 @@ fun LinuxBoxApp(windowSizeClass: WindowSizeClass) {
     reduceEffects = settingsState.reduceEffects,
   ) {
     val user = currentUser
-    if (user == null) {
-      UnauthenticatedNavHost(useWideLayout = useWideLayout)
-    } else {
-      val credentialManager = remember(context) { CredentialManager.create(context) }
-      val scope = rememberCoroutineScope()
-      key(user.uid) {
-        AuthenticatedLinuxBoxContent(
-          currentUserId = user.uid,
-          userEmail = user.email,
-          userDisplayName = user.displayName,
-          enableCloudSync = true,
-          useWideLayout = useWideLayout,
-          settingsViewModel = settingsViewModel,
-          onSignOut = { signOutUser(credentialManager = credentialManager, scope = scope) },
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun UnauthenticatedNavHost(useWideLayout: Boolean) {
-  val navController = rememberNavController()
-  NavHost(
-    navController = navController,
-    startDestination = ROUTE_AUTH,
-    modifier = Modifier.fillMaxSize(),
-  ) {
-    composable(ROUTE_AUTH) {
-      AuthScreen(
-        onAuthSuccess = { /* authStateFlow switches to AuthenticatedLinuxBoxContent automatically */ },
-        onOpenAbout = { navController.navigate(LinuxBoxRoutes.ABOUT) },
-      )
-    }
-    composable(LinuxBoxRoutes.ABOUT) {
-      AboutScreen(
+    key(user?.uid ?: "local") {
+      AuthenticatedLinuxBoxContent(
+        currentUserId = user?.uid.orEmpty(),
+        userEmail = user?.email,
+        userDisplayName = user?.displayName,
+        enableCloudSync = user != null,
         useWideLayout = useWideLayout,
-        onNavigateBack = { navController.popBackStack() },
+        settingsViewModel = settingsViewModel,
+        onSignOut =
+          if (user != null) {
+            { Firebase.auth.signOut() }
+          } else {
+            null
+          },
       )
     }
   }
@@ -157,7 +136,7 @@ internal fun AuthenticatedLinuxBoxContent(
   enableCloudSync: Boolean,
   useWideLayout: Boolean,
   settingsViewModel: SettingsViewModel,
-  onSignOut: () -> Unit,
+  onSignOut: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val view = LocalView.current

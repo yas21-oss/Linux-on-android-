@@ -315,7 +315,7 @@ private fun AccountAndSyncCard(
           val identityLabel =
             userDisplayName?.takeIf { it.isNotBlank() }
               ?: userEmail?.takeIf { it.isNotBlank() }
-              ?: "Google Account"
+              ?: "Signed-in Account"
           Text(
             text = stringResource(R.string.settings_signed_in_as, identityLabel),
             style = MaterialTheme.typography.titleSmall,

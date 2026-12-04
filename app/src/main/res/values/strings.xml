@@ -102,10 +102,6 @@
     <string name="home_action_install_https">Install HTTPS</string>
     <string name="home_action_import_tarball">Import Tar</string>
     <string name="home_action_cancel_install">Cancel</string>
-    <string name="auth_title">YAS Cloud &amp; Terminal</string>
-    <string name="auth_subtitle">Sign in with Google to sync Linux environment profiles and unlock Gemini CLI assistance.</string>
-    <string name="auth_google_button">Sign in with Google</string>
-    <string name="auth_about_button">About &amp; Licenses</string>
     <string name="settings_account_section">ACCOUNT &amp; CLOUD SYNC</string>
     <string name="settings_signed_in_as">Signed in as %1$s</string>
     <string name="settings_cloud_sync_active">Firestore profile sync active</string>
