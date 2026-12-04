@@ -8,8 +8,11 @@ import android.os.Build
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -88,6 +91,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -175,6 +179,8 @@ fun DesktopScreen(
                   text = uiState.statusLabel.uppercase(),
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.primary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
                 )
               }
             },
@@ -438,16 +444,103 @@ fun DesktopScreen(
         }
 
         else -> {
-          DesktopWebView(
-            url = uiState.url,
-            environmentName = uiState.environmentName,
-            hardwareAcceleration = uiState.hardwareAcceleration,
-            touchModeLabel = uiState.touchModeLabel,
-            reloadNonce = uiState.reloadNonce,
-            keyboardTriggerNonce = uiState.keyboardTriggerNonce,
-            onReconnect = { viewModel.retryLaunch() },
-            modifier = viewportModifier.testTag("desktop_webview"),
-          )
+          Box(modifier = viewportModifier) {
+            DesktopWebView(
+              url = uiState.url,
+              environmentName = uiState.environmentName,
+              hardwareAcceleration = uiState.hardwareAcceleration,
+              touchModeLabel = uiState.touchModeLabel,
+              reloadNonce = uiState.reloadNonce,
+              keyboardTriggerNonce = uiState.keyboardTriggerNonce,
+              onReconnect = { viewModel.retryLaunch() },
+              onSetFullscreen = { enabled -> viewModel.setFullscreen(enabled) },
+              onNoVncError = { msg -> viewModel.onNoVncConnectionError(msg) },
+              modifier = Modifier.fillMaxSize().testTag("desktop_webview"),
+            )
+
+            val novncErr = uiState.novncConnectionError
+            if (novncErr != null) {
+              Box(
+                modifier = Modifier.fillMaxSize().padding(16.dp),
+                contentAlignment = Alignment.BottomCenter,
+              ) {
+                CyberCard(
+                  modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().testTag("desktop_novnc_diag_card"),
+                  cutSize = 12.dp,
+                  borderColor = MaterialTheme.colorScheme.error,
+                  accentColor = MaterialTheme.colorScheme.error,
+                ) {
+                  Column(
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                      Text(
+                        text = "VNC Diagnostic • $novncErr",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                      )
+                      IconButton(
+                        onClick = { viewModel.dismissNoVncConnectionError() },
+                        modifier = Modifier.size(32.dp),
+                      ) {
+                        Icon(
+                          imageVector = Icons.Outlined.Close,
+                          contentDescription = "Dismiss diagnostics",
+                          modifier = Modifier.size(18.dp),
+                        )
+                      }
+                    }
+                    if (uiState.novncDiagnosticLog.isNotBlank()) {
+                      Surface(
+                        shape = CyberCutShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp),
+                      ) {
+                        Text(
+                          text = uiState.novncDiagnosticLog,
+                          style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                          modifier = Modifier.verticalScroll(rememberScrollState()).padding(10.dp),
+                        )
+                      }
+                    }
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      CyberButton(
+                        onClick = { viewModel.retryLaunch() },
+                        style = CyberButtonStyle.PRIMARY,
+                        modifier = Modifier.weight(1f).testTag("desktop_diag_retry_button"),
+                      ) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Restart VNC")
+                      }
+                      CyberButton(
+                        onClick = { viewModel.reinstallDesktopPackages() },
+                        style = CyberButtonStyle.OUTLINED,
+                        modifier = Modifier.weight(1f).testTag("desktop_diag_repair_button"),
+                      ) {
+                        Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Repair Pkgs")
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
 
@@ -578,6 +671,21 @@ private class WebViewHolder {
   var instance: WebView? = null
 }
 
+private class YasDesktopJsBridge(
+  private val onSetFullscreen: (Boolean) -> Unit,
+  private val onNoVncError: (String) -> Unit,
+) {
+  @JavascriptInterface
+  fun requestAppFullscreen(enabled: Boolean) {
+    onSetFullscreen(enabled)
+  }
+
+  @JavascriptInterface
+  fun reportNoVncError(message: String) {
+    onNoVncError(message)
+  }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun DesktopWebView(
@@ -588,6 +696,8 @@ private fun DesktopWebView(
   reloadNonce: Int,
   keyboardTriggerNonce: Int,
   onReconnect: () -> Unit,
+  onSetFullscreen: (Boolean) -> Unit,
+  onNoVncError: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val safeUrl = remember(url) { sanitizeLoopbackDesktopUrl(url) }
@@ -706,6 +816,37 @@ private fun DesktopWebView(
             settings.loadWithOverviewMode = true
             isFocusable = true
             isFocusableInTouchMode = true
+            val jsBridge =
+              YasDesktopJsBridge(
+                onSetFullscreen = { enabled -> post { onSetFullscreen(enabled) } },
+                onNoVncError = { msg -> post { onNoVncError(msg) } },
+              )
+            addJavascriptInterface(jsBridge, "YasDesktopBridge")
+            webChromeClient =
+              object : WebChromeClient() {
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                  post { onSetFullscreen(true) }
+                  callback?.onCustomViewHidden()
+                }
+
+                override fun onHideCustomView() {
+                  post { onSetFullscreen(false) }
+                }
+
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                  if (consoleMessage != null) {
+                    val level = consoleMessage.messageLevel()
+                    val msg =
+                      "[WebViewJS:${consoleMessage.lineNumber()}] ${consoleMessage.message()}"
+                    when (level) {
+                      ConsoleMessage.MessageLevel.ERROR -> AppLogger.error("WebViewJS", msg)
+                      ConsoleMessage.MessageLevel.WARNING -> AppLogger.warn("WebViewJS", msg)
+                      else -> AppLogger.info("WebViewJS", msg)
+                    }
+                  }
+                  return true
+                }
+              }
             webViewClient =
               object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -715,6 +856,85 @@ private fun DesktopWebView(
                   val nextUrl = request?.url?.toString()
                   return nextUrl == null || sanitizeLoopbackDesktopUrl(nextUrl) == null
                 }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                  super.onPageFinished(view, url)
+                  val shimScript =
+                    """
+                    (function() {
+                      if (window.__yasShimInstalled) return;
+                      window.__yasShimInstalled = true;
+                      try {
+                        Object.defineProperty(document, 'fullscreenEnabled', { get: function() { return true; }, configurable: true });
+                        Object.defineProperty(document, 'webkitFullscreenEnabled', { get: function() { return true; }, configurable: true });
+                        Object.defineProperty(document, 'fullscreenElement', { get: function() { return window.__yasAppFullscreen ? document.documentElement : null; }, configurable: true });
+                        Object.defineProperty(document, 'webkitFullscreenElement', { get: function() { return window.__yasAppFullscreen ? document.documentElement : null; }, configurable: true });
+                      } catch (e) {}
+                      var toggleAppFs = function(enable) {
+                        try {
+                          if (window.YasDesktopBridge && window.YasDesktopBridge.requestAppFullscreen) {
+                            window.YasDesktopBridge.requestAppFullscreen(!!enable);
+                          }
+                        } catch (e) {}
+                      };
+                      var patchReqFs = function(proto) {
+                        if (!proto) return;
+                        var fn = function() {
+                          window.__yasAppFullscreen = true;
+                          toggleAppFs(true);
+                          try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+                          return Promise.resolve();
+                        };
+                        proto.requestFullscreen = fn;
+                        proto.webkitRequestFullscreen = fn;
+                        proto.webkitRequestFullScreen = fn;
+                      };
+                      patchReqFs(Element.prototype);
+                      var exitFn = function() {
+                        window.__yasAppFullscreen = false;
+                        toggleAppFs(false);
+                        try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+                        return Promise.resolve();
+                      };
+                      document.exitFullscreen = exitFn;
+                      document.webkitExitFullscreen = exitFn;
+                      document.webkitCancelFullScreen = exitFn;
+
+                      var lastReportedErr = '';
+                      var checkStatus = function() {
+                        var el = document.getElementById('noVNC_status');
+                        if (!el) return;
+                        var cls = el.className || '';
+                        var txt = (el.textContent || '').trim();
+                        if (txt && (cls.indexOf('error') !== -1 || txt.toLowerCase().indexOf('failed to connect') !== -1)) {
+                          if (txt !== lastReportedErr) {
+                            lastReportedErr = txt;
+                            if (window.YasDesktopBridge && window.YasDesktopBridge.reportNoVncError) {
+                              window.YasDesktopBridge.reportNoVncError(txt);
+                            }
+                          }
+                        }
+                      };
+                      var attachObserver = function() {
+                        var target = document.getElementById('noVNC_status');
+                        if (target) {
+                          checkStatus();
+                          new MutationObserver(checkStatus).observe(target, {
+                            attributes: true,
+                            childList: true,
+                            characterData: true,
+                            subtree: true
+                          });
+                        } else {
+                          setTimeout(attachObserver, 500);
+                        }
+                      };
+                      attachObserver();
+                    })();
+                    """.trimIndent()
+                  view?.evaluateJavascript(shimScript, null)
+                }
+
                 override fun onReceivedError(
                   view: WebView?,
                   request: WebResourceRequest?,
@@ -998,7 +1218,9 @@ private fun sanitizeLoopbackDesktopUrl(rawUrl: String): String? {
 private fun safelyDestroyWebView(webView: WebView, detachFromParent: Boolean) {
   if (webView.getTag(R.id.webview_destroyed_tag) == true) return
   webView.setTag(R.id.webview_destroyed_tag, true)
+  webView.removeJavascriptInterface("YasDesktopBridge")
   webView.stopLoading()
+  webView.webChromeClient = null
   webView.webViewClient = WebViewClient()
   if (detachFromParent) {
     (webView.parent as? ViewGroup)?.removeView(webView)

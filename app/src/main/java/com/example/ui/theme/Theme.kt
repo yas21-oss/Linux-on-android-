@@ -12,6 +12,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
 enum class ThemeMode(val label: String) {
@@ -234,6 +236,7 @@ fun LinuxBoxTheme(
     )
 
   CompositionLocalProvider(
+    LocalLayoutDirection provides LayoutDirection.Ltr,
     LocalLinuxBoxColors provides extendedColors,
     LocalReduceEffects provides reduceEffects,
   ) {

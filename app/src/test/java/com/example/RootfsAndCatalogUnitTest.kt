@@ -9,6 +9,7 @@ import com.example.model.EnvironmentSettings
 import com.example.navigation.LinuxBoxRoutes
 import com.example.runtime.DesktopLaunchResult
 import com.example.runtime.DistroCatalog
+import com.example.runtime.LocalNovncBridge
 import com.example.runtime.ProotBinaryResolver
 import com.example.runtime.ProotBinaryStatus
 import com.example.runtime.ProotCommandBuilder
@@ -24,10 +25,19 @@ import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -512,6 +522,99 @@ class RootfsAndCatalogUnitTest {
     val installer = RootfsInstaller.getInstance(context)
     repeat(10) {
       installer.cancelInstall("nonexistent-env-id")
+    }
+  }
+
+  @Test
+  fun `LocalNovncBridge serves noVNC assets and tunnels WebSocket RFB binary frames`() {
+    val rootfs = Files.createTempDirectory("novnc-bridge-test").toFile()
+    val novncDir = File(rootfs, "usr/share/webapps/novnc").apply { mkdirs() }
+    File(novncDir, "vnc.html").writeText("<html><title>noVNC</title></html>")
+    File(novncDir, "app").mkdirs()
+    File(novncDir, "app/ui.js").writeText("export default {};")
+
+    val vncServer = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+    val vncPort = vncServer.localPort
+    val bridgePort = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+    val receivedFromClient = AtomicReference("")
+    val vncLatch = CountDownLatch(1)
+    val serverThread =
+      Thread {
+        runCatching {
+          vncServer.accept().use { sock ->
+            val out = sock.getOutputStream()
+            out.write("RFB 003.008\n".toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+            val buf = ByteArray(12)
+            val n = sock.getInputStream().read(buf)
+            if (n > 0) {
+              receivedFromClient.set(String(buf, 0, n, StandardCharsets.US_ASCII))
+            }
+            vncLatch.countDown()
+          }
+        }
+      }.apply { start() }
+
+    val bridge =
+      LocalNovncBridge(
+        rootfsDir = rootfs,
+        novncGuestDir = "/usr/share/webapps/novnc",
+        listenPort = bridgePort,
+        targetVncPort = vncPort,
+      )
+    bridge.start()
+
+    try {
+      val client = OkHttpClient()
+      val htmlResp =
+        client
+          .newCall(
+            Request.Builder().url("http://127.0.0.1:$bridgePort/vnc.html?autoconnect=true").build()
+          )
+          .execute()
+      htmlResp.use { resp ->
+        assertEquals(200, resp.code)
+        assertTrue(resp.body?.string().orEmpty().contains("<title>noVNC</title>"))
+      }
+
+      val jsResp =
+        client
+          .newCall(Request.Builder().url("http://127.0.0.1:$bridgePort/app/ui.js").build())
+          .execute()
+      jsResp.use { resp ->
+        assertEquals(200, resp.code)
+        assertTrue(resp.header("Content-Type").orEmpty().contains("javascript"))
+      }
+
+      val wsGreeting = AtomicReference("")
+      val wsLatch = CountDownLatch(1)
+      val wsReq =
+        Request.Builder()
+          .url("ws://127.0.0.1:$bridgePort/websockify")
+          .header("Sec-WebSocket-Protocol", "binary")
+          .build()
+      val ws =
+        client.newWebSocket(
+          wsReq,
+          object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+              wsGreeting.set(bytes.utf8())
+              webSocket.send("RFB 003.008\n".encodeUtf8())
+              wsLatch.countDown()
+            }
+          },
+        )
+      assertTrue("Timed out waiting for RFB greeting via LocalNovncBridge", wsLatch.await(4, TimeUnit.SECONDS))
+      assertTrue("Timed out waiting for mock VNC server receipt", vncLatch.await(4, TimeUnit.SECONDS))
+      assertEquals("RFB 003.008\n", wsGreeting.get())
+      assertEquals("RFB 003.008\n", receivedFromClient.get())
+      ws.close(1000, "done")
+    } finally {
+      bridge.stop()
+      runCatching { vncServer.close() }
+      serverThread.join(1000L)
+      rootfs.deleteRecursively()
     }
   }
 }

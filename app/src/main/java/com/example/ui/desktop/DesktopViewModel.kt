@@ -38,6 +38,8 @@ data class DesktopUiState(
   val errorMessage: String? = null,
   val isNetworkDnsError: Boolean = false,
   val errorDetailLog: String = "",
+  val novncConnectionError: String? = null,
+  val novncDiagnosticLog: String = "",
   val disconnected: Boolean = false,
   val reloadNonce: Int = 0,
   val keyboardTriggerNonce: Int = 0,
@@ -91,13 +93,20 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
   fun confirmDesktopInstall() {
     val targetId = boundId.ifBlank { _uiState.value.environmentId }
     if (targetId.isBlank()) return
-    launchSession(targetId, confirmInstall = true)
+    launchSession(targetId, confirmInstall = true, forceReinstall = false)
+  }
+
+  fun reinstallDesktopPackages() {
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    desktopLauncher.stopDesktop(targetId)
+    launchSession(targetId, confirmInstall = true, forceReinstall = true)
   }
 
   fun retryLaunch() {
     val targetId = boundId.ifBlank { _uiState.value.environmentId }
     if (targetId.isBlank()) return
-    launchSession(targetId, confirmInstall = lastConfirmInstall)
+    launchSession(targetId, confirmInstall = lastConfirmInstall, forceReinstall = false)
   }
 
   fun retryInstall() {
@@ -112,7 +121,11 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     installer.cancelInstall(targetId)
   }
 
-  private fun launchSession(environmentId: String, confirmInstall: Boolean) {
+  private fun launchSession(
+    environmentId: String,
+    confirmInstall: Boolean,
+    forceReinstall: Boolean = false,
+  ) {
     boundId = environmentId
     lastConfirmInstall = confirmInstall
     val env = repo.get(environmentId)
@@ -139,6 +152,8 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
         errorMessage = null,
         isNetworkDnsError = false,
         errorDetailLog = "",
+        novncConnectionError = null,
+        novncDiagnosticLog = "",
         disconnected = false,
       )
     }
@@ -149,6 +164,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
           desktopLauncher.launchDesktop(
             environmentId = environmentId,
             confirmInstall = confirmInstall,
+            forceReinstall = forceReinstall,
             onProgress = { progress ->
               _uiState.update { it.copy(launchProgress = progress) }
             },
@@ -259,8 +275,32 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     _uiState.update { it.copy(isFullscreen = !it.isFullscreen) }
   }
 
+  fun setFullscreen(enabled: Boolean) {
+    _uiState.update { it.copy(isFullscreen = enabled) }
+  }
+
   fun exitFullscreen() {
     _uiState.update { it.copy(isFullscreen = false) }
+  }
+
+  fun onNoVncConnectionError(message: String) {
+    val cleanMsg = message.trim().ifBlank { "Failed to connect to server" }
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    viewModelScope.launch {
+      val diag = desktopLauncher.readLiveDiagnostics(targetId)
+      AppLogger.error("Desktop", "noVNC reported '$cleanMsg' for $targetId:\n$diag")
+      _uiState.update {
+        it.copy(
+          novncConnectionError = cleanMsg,
+          novncDiagnosticLog = diag,
+        )
+      }
+    }
+  }
+
+  fun dismissNoVncConnectionError() {
+    _uiState.update { it.copy(novncConnectionError = null, novncDiagnosticLog = "") }
   }
 
   fun toggleVirtualKeyboard() {
@@ -277,7 +317,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun reloadDesktop() {
-    _uiState.update { it.copy(reloadNonce = it.reloadNonce + 1) }
+    _uiState.update { it.copy(novncConnectionError = null, reloadNonce = it.reloadNonce + 1) }
     AppLogger.info("Desktop", "Reloaded desktop WebView (env=${_uiState.value.environmentId})")
   }
 
@@ -296,6 +336,8 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
         disconnected = true,
         errorMessage = null,
         errorDetailLog = "",
+        novncConnectionError = null,
+        novncDiagnosticLog = "",
         statusLabel = "Disconnected • about:blank",
       )
     }

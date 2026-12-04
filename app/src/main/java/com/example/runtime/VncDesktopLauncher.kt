@@ -12,6 +12,7 @@ import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -68,6 +69,7 @@ class VncDesktopLauncher(private val context: Context) {
   suspend fun launchDesktop(
     environmentId: String,
     confirmInstall: Boolean = false,
+    forceReinstall: Boolean = false,
     onProgress: (String) -> Unit = {},
     onLogLine: (String) -> Unit = {},
   ): DesktopLaunchResult =
@@ -103,10 +105,12 @@ class VncDesktopLauncher(private val context: Context) {
       val vncPort = 5900 + displayNum
       val novncPort = 6080 + displayNum
       val geometry = resolveGeometry(settings.desktopResolution)
+      val rootfs = repo.rootfsDir(safeId)
+      val novncEntryFile = resolveNovncEntryFileName(rootfs)
       val novncUrl =
-        "http://127.0.0.1:$novncPort/vnc.html?autoconnect=true&resize=scale&host=127.0.0.1&port=$novncPort"
+        "http://127.0.0.1:$novncPort/$novncEntryFile?autoconnect=true&resize=scale&host=127.0.0.1&port=$novncPort&path=websockify&encrypt=0"
 
-      if (isLoopbackPortOpen(vncPort) && isLoopbackPortOpen(novncPort)) {
+      if (!forceReinstall && isLoopbackPortOpen(vncPort) && isLoopbackPortOpen(novncPort)) {
         runtimeManager.registerDesktopRunning(safeId)
         return@withContext DesktopLaunchResult.Ready(
           novncUrl = novncUrl,
@@ -117,10 +121,9 @@ class VncDesktopLauncher(private val context: Context) {
         )
       }
 
-      val rootfs = repo.rootfsDir(safeId)
       val plan = buildPackagePlan(rootfs, effectiveDesktop)
 
-      if (!areDesktopPackagesInstalled(rootfs, effectiveDesktop)) {
+      if (forceReinstall || !areDesktopPackagesInstalled(rootfs, effectiveDesktop)) {
         if (!confirmInstall) {
           val preview =
             plan?.previewCommand
@@ -159,13 +162,12 @@ class VncDesktopLauncher(private val context: Context) {
         }
       }
 
-      if (!hasVncServerBinary(rootfs) || !hasWebsockifyBinary(rootfs)) {
+      if (!hasVncServerBinary(rootfs) || !hasNovncWebAssets(rootfs)) {
         val missingMsg =
           buildString {
             append("Required VNC components are still missing inside ${env.name}: ")
             val missing = ArrayList<String>()
             if (!hasVncServerBinary(rootfs)) missing.add("Xtigervnc/Xvnc")
-            if (!hasWebsockifyBinary(rootfs)) missing.add("websockify")
             if (!hasNovncWebAssets(rootfs)) missing.add("noVNC web files")
             append(missing.joinToString(", "))
           }
@@ -208,16 +210,23 @@ class VncDesktopLauncher(private val context: Context) {
         delay(500L)
       }
 
-      if (!vncOpen || !novncOpen) {
+      if (vncOpen && novncOpen) {
+        // Re-verify after xstartup has a moment to connect to Xvnc so transient startup crashes are caught.
+        delay(650L)
+        vncOpen = isLoopbackPortOpen(vncPort)
+        novncOpen = isLoopbackPortOpen(novncPort)
+      }
+
+      if (!vncOpen || !novncOpen || spawnResult.process?.isProcessAlive() == false) {
         val exitInfo =
           spawnResult.process?.let { proc ->
             if (!proc.isProcessAlive()) " (process exited with code ${runCatching { proc.exitValue() }.getOrDefault(-1)})"
-            else " (timed out after 15s)"
+            else " (timed out or port closed)"
           }.orEmpty()
         val combinedLogs = collectVncLogs(tmpDir, displayNum)
         stopDesktop(safeId)
         val diagSummary =
-          "VNC/noVNC failed to listen on 127.0.0.1:$vncPort (open=$vncOpen) / 127.0.0.1:$novncPort (open=$novncOpen)$exitInfo."
+          "VNC/noVNC failed to stay active on 127.0.0.1:$vncPort (open=$vncOpen) / 127.0.0.1:$novncPort (open=$novncOpen)$exitInfo."
         AppLogger.error("Desktop", "$diagSummary\n$combinedLogs")
         return@withContext DesktopLaunchResult.Error(
           message = diagSummary,
@@ -239,8 +248,27 @@ class VncDesktopLauncher(private val context: Context) {
       )
     }
 
+  suspend fun readLiveDiagnostics(environmentId: String): String =
+    withContext(Dispatchers.IO) {
+      val safeId = runCatching { Sanitizer.sanitizeEnvironmentId(environmentId) }.getOrNull()
+        ?: return@withContext "Invalid environment ID"
+      val displayNum = ((safeId.hashCode() and 0x7FFFFFFF) % 40) + 1
+      val vncPort = 5900 + displayNum
+      val novncPort = 6080 + displayNum
+      val vncOpen = isLoopbackPortOpen(vncPort)
+      val novncOpen = isLoopbackPortOpen(novncPort)
+      val tmpDir = File(envsRoot, "$safeId/tmp")
+      val logs = collectVncLogs(tmpDir, displayNum)
+      buildString {
+        appendLine("Display :$displayNum | VNC 127.0.0.1:$vncPort open=$vncOpen | noVNC 127.0.0.1:$novncPort open=$novncOpen")
+        appendLine()
+        append(logs)
+      }.trim()
+    }
+
   fun stopDesktop(environmentId: String) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+    activeBridges.remove(safeId)?.stop()
     PidFileManager.stopPidFile(envsRoot, safeId, PidFileManager.PID_WEBSOCKIFY)
     PidFileManager.stopPidFile(envsRoot, safeId, PidFileManager.PID_VNC)
     AppLogger.info("Desktop", "Stopped VNC/noVNC processes for $safeId")
@@ -251,17 +279,27 @@ class VncDesktopLauncher(private val context: Context) {
       ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
     }
 
-  private fun hasWebsockifyBinary(rootfs: File): Boolean =
-    listOf("usr/bin/websockify", "usr/local/bin/websockify").any {
-      ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
+  private fun resolveNovncGuestDir(rootfs: File): String? =
+    when {
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/webapps/novnc/vnc.html") ||
+        ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/webapps/novnc/vnc_lite.html") ->
+        "/usr/share/webapps/novnc"
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/novnc/vnc.html") ||
+        ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/novnc/vnc_lite.html") ->
+        "/usr/share/novnc"
+      else -> null
     }
 
-  private fun hasNovncWebAssets(rootfs: File): Boolean =
-    listOf(
-      "usr/share/novnc/vnc.html",
-      "usr/share/novnc/vnc_lite.html",
-      "usr/share/webapps/novnc/vnc.html",
-    ).any { ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it") }
+  private fun resolveNovncEntryFileName(rootfs: File): String =
+    when {
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/webapps/novnc/vnc.html") ||
+        ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/novnc/vnc.html") -> "vnc.html"
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/webapps/novnc/vnc_lite.html") ||
+        ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/share/novnc/vnc_lite.html") -> "vnc_lite.html"
+      else -> "vnc.html"
+    }
+
+  private fun hasNovncWebAssets(rootfs: File): Boolean = resolveNovncGuestDir(rootfs) != null
 
   private fun areDesktopPackagesInstalled(rootfs: File, desktop: DesktopOption): Boolean {
     val hasDe =
@@ -276,7 +314,7 @@ class VncDesktopLauncher(private val context: Context) {
             ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
           }
       }
-    return hasVncServerBinary(rootfs) && hasDe && hasWebsockifyBinary(rootfs) && hasNovncWebAssets(rootfs)
+    return hasVncServerBinary(rootfs) && hasDe && hasNovncWebAssets(rootfs)
   }
 
   private fun buildPackagePlan(rootfs: File, desktop: DesktopOption): DesktopPackagePlan? {
@@ -299,14 +337,17 @@ class VncDesktopLauncher(private val context: Context) {
       ProotCommandBuilder.guestBinaryPresent(rootfs, "/sbin/apk") ||
         ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/apk") -> {
         val dePkgs = if (isLxde) "lxpanel pcmanfm openbox lxterminal" else "xfce4 xfce4-terminal"
-        val cmd = "apk update && apk add --no-cache $dePkgs dbus tigervnc novnc py3-websockify"
+        val cmd = "apk update && apk add --no-cache $dePkgs dbus dbus-x11 tigervnc novnc py3-websockify font-misc-misc font-cursor-misc"
         val script =
           """
           if [ -f /etc/apk/repositories ]; then
             sed -i '/community/s/^#//' /etc/apk/repositories 2>/dev/null || true
           fi
           apk update || exit $?
-          apk add --no-cache $dePkgs dbus tigervnc novnc && (apk add --no-cache py3-websockify || apk add --no-cache websockify)
+          apk add --no-cache $dePkgs dbus tigervnc novnc && \
+            (apk add --no-cache py3-websockify || apk add --no-cache websockify) && \
+            (apk add --no-cache dbus-x11 2>/dev/null || true) && \
+            (apk add --no-cache font-misc-misc font-cursor-misc font-dejavu 2>/dev/null || true)
           """.trimIndent()
         DesktopPackagePlan(managerName = "apk", previewCommand = cmd, script = script)
       }
@@ -481,15 +522,19 @@ class VncDesktopLauncher(private val context: Context) {
 
     val launchScript =
       """
-      mkdir -p "${'$'}HOME/.vnc" /tmp/.X11-unix
+      mkdir -p "${'$'}HOME/.vnc" /tmp/.X11-unix /tmp/runtime-root
       chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+      chmod 700 /tmp/runtime-root 2>/dev/null || true
+      export XDG_RUNTIME_DIR=/tmp/runtime-root
+      command -v dbus-uuidgen >/dev/null 2>&1 && dbus-uuidgen --ensure 2>/dev/null || true
       rm -f "/tmp/.X${displayNum}-lock" "/tmp/.X11-unix/X${displayNum}"
       cat > "${'$'}HOME/.vnc/xstartup" << 'EOF'
 #!/bin/sh
 unset SESSION_MANAGER
 unset DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR=/tmp/runtime-root
 if command -v dbus-launch >/dev/null 2>&1; then
-  eval $(dbus-launch --sh-syntax)
+  eval $(dbus-launch --sh-syntax 2>/dev/null)
 fi
 $deStartCmd
 EOF
@@ -499,28 +544,53 @@ EOF
         echo "ERROR: Xtigervnc / Xvnc binary not found in PATH" > /tmp/xvnc_${displayNum}.log
         exit 127
       fi
-      "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -interface 127.0.0.1 -SecurityTypes None -geometry $geometry -depth 24 >/tmp/xvnc_${displayNum}.log 2>&1 &
+      "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -interface 127.0.0.1 -SecurityTypes None -AlwaysShared -geometry $geometry -depth 24 >/tmp/xvnc_${displayNum}.log 2>&1 &
       XVNC_PID=${'$'}!
       echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
       sleep 1
       if ! kill -0 "${'$'}XVNC_PID" 2>/dev/null; then
-        "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost -SecurityTypes None -geometry $geometry -depth 24 >>/tmp/xvnc_${displayNum}.log 2>&1 &
+        rm -f "/tmp/.X${displayNum}-lock" "/tmp/.X11-unix/X${displayNum}"
+        "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost -SecurityTypes None -AlwaysShared -geometry $geometry -depth 24 >>/tmp/xvnc_${displayNum}.log 2>&1 &
         XVNC_PID=${'$'}!
         echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
         sleep 1
       fi
-      DISPLAY=:$displayNum "${'$'}HOME/.vnc/xstartup" >/tmp/de_${displayNum}.log 2>&1 &
-      NOVNC_WEB=/usr/share/novnc
-      [ -d /usr/share/webapps/novnc ] && NOVNC_WEB=/usr/share/webapps/novnc
-      WEBSOCKIFY_BIN=$(command -v websockify || true)
-      if [ -z "${'$'}WEBSOCKIFY_BIN" ]; then
-        echo "ERROR: websockify binary not found in PATH" > /tmp/websockify_${displayNum}.log
-        exit 127
+      if ! kill -0 "${'$'}XVNC_PID" 2>/dev/null; then
+        rm -f "/tmp/.X${displayNum}-lock" "/tmp/.X11-unix/X${displayNum}"
+        "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost -SecurityTypes None -fp built-ins -geometry $geometry -depth 24 >>/tmp/xvnc_${displayNum}.log 2>&1 &
+        XVNC_PID=${'$'}!
+        echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
+        sleep 1
       fi
-      exec "${'$'}WEBSOCKIFY_BIN" --web "${'$'}NOVNC_WEB" 127.0.0.1:$novncPort 127.0.0.1:$vncPort >/tmp/websockify_${displayNum}.log 2>&1
+      if ! kill -0 "${'$'}XVNC_PID" 2>/dev/null; then
+        rm -f "/tmp/.X${displayNum}-lock" "/tmp/.X11-unix/X${displayNum}"
+        "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost -geometry $geometry -depth 24 >>/tmp/xvnc_${displayNum}.log 2>&1 &
+        XVNC_PID=${'$'}!
+        echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
+        sleep 1
+      fi
+      if ! kill -0 "${'$'}XVNC_PID" 2>/dev/null; then
+        echo "ERROR: Xvnc failed to stay running" >> /tmp/xvnc_${displayNum}.log
+        exit 1
+      fi
+      DISPLAY=:$displayNum "${'$'}HOME/.vnc/xstartup" >/tmp/de_${displayNum}.log 2>&1 &
+      wait "${'$'}XVNC_PID"
       """.trimIndent()
 
     return try {
+      val novncGuestDir =
+        resolveNovncGuestDir(rootfs)
+          ?: return VncSpawnOutcome(errorMessage = "noVNC web directory not found in rootfs")
+      val bridge =
+        LocalNovncBridge(
+          rootfsDir = rootfs,
+          novncGuestDir = novncGuestDir,
+          listenPort = novncPort,
+          targetVncPort = vncPort,
+        )
+      bridge.start()
+      activeBridges[env.id] = bridge
+
       val wrappedScript =
         "echo \$\$ > /run/yas-pids/${PidFileManager.PID_WEBSOCKIFY}; $launchScript"
       val spec =
@@ -564,6 +634,7 @@ EOF
       }
       VncSpawnOutcome(process = process)
     } catch (e: IOException) {
+      activeBridges.remove(env.id)?.stop()
       VncSpawnOutcome(errorMessage = "Failed starting VNC/noVNC: ${e.message}")
     }
   }
@@ -624,5 +695,9 @@ EOF
         }
       }
       .getOrDefault(false)
+  }
+
+  companion object {
+    private val activeBridges = ConcurrentHashMap<String, LocalNovncBridge>()
   }
 }
