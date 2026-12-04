@@ -126,8 +126,8 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
     val ready = binaryStatus as ProotBinaryStatus.Ready
     val repo = EnvironmentRepository.get()
     val env = repo.get(safeId) ?: return Result.failure(IllegalStateException("Environment $safeId not found"))
-    if (!env.installed) {
-      val msg = "Environment \"${env.name}\" is not installed yet. Install its rootfs first."
+    if (!env.isReady || !RootfsInstaller.getInstance(appContext).isEnvironmentReady(safeId)) {
+      val msg = "Environment \"${env.name}\" is not ready (${env.installStatus.label}). Finish rootfs installation first."
       setError(safeId, msg)
       return Result.failure(IllegalStateException(msg))
     }
@@ -146,8 +146,8 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
     val repo = EnvironmentRepository.get()
     val env = repo.get(safeId) ?: return false
 
-    if (!env.installed) {
-      setError(safeId, "Rootfs is not installed yet for \"${env.name}\". Install or import a tarball first.")
+    if (!env.isReady || !RootfsInstaller.getInstance(appContext).isEnvironmentReady(safeId)) {
+      setError(safeId, "Rootfs state is ${env.installStatus.label} for \"${env.name}\". Wait until READY before launching.")
       return false
     }
 
@@ -215,7 +215,10 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
             ))
       }
 
-      AppLogger.info("Runtime", "Started proot runtime for $safeId (shell=$shell)")
+      AppLogger.info(
+        "Runtime",
+        "Started runtime for $safeId (shell=$shell, rootChroot=${spec.usingRootChroot}, qemu=${spec.qemuBinaryUsed?.name ?: "none"})",
+      )
 
       processWatchers[safeId]?.cancel()
       processWatchers[safeId] =

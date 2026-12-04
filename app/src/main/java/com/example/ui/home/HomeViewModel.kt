@@ -16,6 +16,7 @@ import com.example.runtime.AutoOpenEvent
 import com.example.runtime.EnvironmentRuntimeManager
 import com.example.runtime.ProotBinaryResolver
 import com.example.runtime.ProotBinaryStatus
+import com.example.runtime.RootCapabilityDetector
 import com.example.runtime.RootfsInstallState
 import com.example.runtime.RootfsInstaller
 import kotlinx.coroutines.CancellationException
@@ -35,6 +36,7 @@ data class HomeUiState(
   val selectedEnvironmentId: String = "",
   val selectedStatusFilter: String = "All",
   val prootBinaryStatus: ProotBinaryStatus? = null,
+  val isRootDetected: Boolean = false,
   val installStates: Map<String, RootfsInstallState> = emptyMap(),
   val runtimeErrors: Map<String, String> = emptyMap(),
   val cloudSyncError: String? = null,
@@ -52,7 +54,10 @@ class HomeViewModel(
 
   private val _uiState =
     MutableStateFlow(
-      HomeUiState(prootBinaryStatus = ProotBinaryResolver.resolve(appContext))
+      HomeUiState(
+        prootBinaryStatus = ProotBinaryResolver.resolve(appContext),
+        isRootDetected = RootCapabilityDetector.isRootAvailable(),
+      )
     )
   val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
@@ -67,6 +72,7 @@ class HomeViewModel(
         val merged =
           envs.map { env ->
             val runtime = runtimes[env.id]
+            val installState = installs[env.id]
             if (runtime != null) {
               env.copy(
                 status = runtime.status,
@@ -75,7 +81,12 @@ class HomeViewModel(
             } else {
               env.copy(
                 status = EnvironmentStatus.STOPPED,
-                uptimeLabel = if (env.installed) "Stopped" else "Not installed",
+                uptimeLabel =
+                  when {
+                    installState?.isActive == true -> installState.stage.label
+                    env.isReady -> "Stopped"
+                    else -> env.installStatus.label
+                  },
               )
             }
           }

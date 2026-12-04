@@ -2,14 +2,18 @@ package com.example.runtime
 
 import java.io.File
 import java.io.IOException
+import java.net.URI
 
 object Sanitizer {
   private val ENV_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,48}$")
   private val ALIAS_REGEX = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
   private val USERNAME_REGEX = Regex("^[a-z_][a-z0-9_-]{0,30}$")
   private val HOSTNAME_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-  private val ALLOWED_SHELLS = setOf("/bin/bash", "/bin/zsh", "/bin/sh", "/bin/ash", "/usr/bin/bash", "/usr/bin/zsh")
+  private val ALLOWED_SHELLS =
+    setOf("/bin/bash", "/bin/zsh", "/bin/sh", "/bin/ash", "/usr/bin/bash", "/usr/bin/zsh")
+  private val ALLOWED_ARCHS = setOf("arm64-v8a", "armeabi-v7a", "x86_64")
   private val IPV4_OR_IPV6_SIMPLE = Regex("^[0-9a-fA-F:.]{3,45}$")
+  private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
   fun sanitizeEnvironmentId(raw: String): String {
     val trimmed = raw.trim()
@@ -38,7 +42,8 @@ object Sanitizer {
         .replace(Regex("[^a-z0-9_-]+"), "")
         .take(31)
     if (cleaned.isEmpty()) return "dev"
-    val fixed = if (cleaned.first().isLetter() || cleaned.first() == '_') cleaned else "u$cleaned".take(31)
+    val fixed =
+      if (cleaned.first().isLetter() || cleaned.first() == '_') cleaned else "u$cleaned".take(31)
     return if (fixed.matches(USERNAME_REGEX)) fixed else "dev"
   }
 
@@ -58,6 +63,25 @@ object Sanitizer {
     return if (trimmed in ALLOWED_SHELLS) trimmed else "/bin/bash"
   }
 
+  fun sanitizeTargetArch(raw: String, fallback: String = "arm64-v8a"): String {
+    val trimmed = raw.trim()
+    return if (trimmed in ALLOWED_ARCHS) trimmed else fallback
+  }
+
+  fun sanitizeOptionalHttpUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return ""
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    if (scheme != "https" && scheme != "http") return ""
+    return if (uri.host.isNullOrBlank()) "" else trimmed
+  }
+
+  fun sanitizeOptionalSha256(raw: String): String {
+    val trimmed = raw.trim().lowercase()
+    return if (trimmed.matches(SHA256_REGEX)) trimmed else ""
+  }
+
   fun sanitizeDnsServers(raw: String): List<String> {
     val parsed =
       raw
@@ -67,6 +91,9 @@ object Sanitizer {
         .distinct()
     return parsed.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
   }
+
+  fun shellSingleQuote(value: String): String =
+    "'" + value.replace("'", "'\"'\"'") + "'"
 
   /**
    * Resolves [untrustedRelativePath] inside [baseDir] and throws [SecurityException] if any segment
@@ -115,8 +142,6 @@ object Sanitizer {
   fun validateSymlinkTarget(rootfsDir: File, linkParentDir: File, linkTarget: String): Boolean {
     if (linkTarget.isEmpty() || linkTarget.indexOf('\u0000') >= 0) return false
     if (linkTarget.startsWith("/")) {
-      // Absolute targets inside a Linux rootfs resolve relative to rootfs inside proot.
-      // Still verify normalizing `..` doesn't attempt suspicious control sequences.
       return !linkTarget.contains('\n') && !linkTarget.contains('\r')
     }
     val canonicalBase = rootfsDir.canonicalFile

@@ -46,6 +46,7 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.runtime.ProotBinaryResolver
 import com.example.runtime.ProotBinaryStatus
+import com.example.runtime.RootCapabilityDetector
 import com.example.ui.components.CyberBackground
 import com.example.ui.components.CyberCard
 import com.example.ui.components.CyberCutShape
@@ -300,6 +301,22 @@ private fun RuntimeBinaryDiagnosticsCard(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
               )
             }
+            val rootInfo = remember { RootCapabilityDetector.detect() }
+            Text(
+              text = "Supported ABIs: ${status.supportedAbis.joinToString(", ")}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = "QEMU User-Mode (-q): ${if (status.qemuBinaries.isEmpty()) "None bundled" else status.qemuBinaries.keys.joinToString(", ")}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+              text = "Root chroot capability: ${if (rootInfo.isRootDetected) "su detected (${rootInfo.suBinaryPath})" else "Not rooted (PRoot user-space active)"}",
+              style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Text(
               text = "nativeLibraryDir: ${status.nativeLibDir}",
               style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),

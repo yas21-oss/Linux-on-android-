@@ -43,6 +43,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Keyboard
@@ -58,6 +60,7 @@ import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
@@ -93,6 +96,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.logging.AppLogger
+import com.example.runtime.RootfsInstallStage
+import com.example.runtime.RootfsInstallState
 import com.example.ui.components.CyberButton
 import com.example.ui.components.CyberButtonStyle
 import com.example.ui.components.CyberCard
@@ -224,6 +229,20 @@ fun DesktopScreen(
           }
         }
 
+        uiState.isBlockedNotReady -> {
+          DesktopNotReadyCard(
+            environmentName = uiState.environmentName,
+            installState = uiState.activeInstallState,
+            onRetryInstall = { viewModel.retryInstall() },
+            onCancelInstall = {
+              viewModel.cancelInstall()
+              onNavigateBack()
+            },
+            onNavigateBack = onNavigateBack,
+            modifier = viewportModifier,
+          )
+        }
+
         uiState.isLaunching -> {
           Box(
             modifier = viewportModifier.padding(24.dp),
@@ -241,7 +260,7 @@ fun DesktopScreen(
               ) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 Text(
-                  text = "Starting XFCE / TigerVNC / noVNC",
+                  text = "Starting ${uiState.desktopName} / TigerVNC / noVNC",
                   style = MaterialTheme.typography.titleMedium,
                   color = MaterialTheme.colorScheme.onSurface,
                   textAlign = TextAlign.Center,
@@ -732,7 +751,117 @@ private fun DesktopStandbyViewport(
         ) {
           Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(modifier = Modifier.width(6.dp))
-          Text(text = "Start XFCE / noVNC")
+          Text(text = "Start ${environmentName} Desktop")
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun DesktopNotReadyCard(
+  environmentName: String,
+  installState: RootfsInstallState?,
+  onRetryInstall: () -> Unit,
+  onCancelInstall: () -> Unit,
+  onNavigateBack: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val isFailed = installState?.stage == RootfsInstallStage.FAILED
+  val isActive = installState?.isActive == true
+  val mbDone = (installState?.bytesProcessed ?: 0L) / (1024L * 1024L)
+  val totalMb =
+    if ((installState?.totalBytes ?: -1L) > 0L) {
+      "${installState!!.totalBytes / (1024L * 1024L)} MB"
+    } else {
+      "..."
+    }
+
+  Box(
+    modifier = modifier.padding(24.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    CyberCard(
+      modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().testTag("desktop_not_ready_card"),
+      cutSize = 14.dp,
+      borderColor = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+      accentColor = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+      highlighted = isActive,
+    ) {
+      Column(
+        modifier = Modifier.fillMaxWidth().padding(22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Text(
+          text =
+            when {
+              isActive -> "Installing $environmentName"
+              isFailed -> "Rootfs Installation Failed"
+              else -> "Environment Not Installed"
+            },
+          style = MaterialTheme.typography.titleMedium,
+          color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+          textAlign = TextAlign.Center,
+        )
+        Text(
+          text =
+            when {
+              isActive && installState != null -> {
+                val pct =
+                  installState.fraction?.let { "${(it * 100f).toInt().coerceIn(0, 100)}%" } ?: "Active"
+                "${installState.detail.ifBlank { installState.stage.label }} ($mbDone MB / $totalMb • $pct)"
+              }
+              isFailed ->
+                installState?.errorMessage
+                  ?: "Installation interrupted. Desktop stays blocked until rootfs reaches READY."
+              else ->
+                "\"$environmentName\" must finish installing its rootfs before launching VNC / noVNC."
+            },
+          style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+        if (isActive && installState != null) {
+          val fraction = installState.fraction
+          if (fraction != null) {
+            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+          } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          }
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (isActive) {
+            CyberButton(
+              onClick = onCancelInstall,
+              style = CyberButtonStyle.DANGER,
+              modifier = Modifier.weight(1f).testTag("desktop_cancel_install_button"),
+            ) {
+              Icon(Icons.Outlined.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Cancel")
+            }
+          } else {
+            CyberButton(
+              onClick = onRetryInstall,
+              style = CyberButtonStyle.PRIMARY,
+              modifier = Modifier.weight(1f).testTag("desktop_resume_install_button"),
+            ) {
+              Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(if (isFailed) "Resume Install" else "Install HTTPS")
+            }
+          }
+          CyberButton(
+            onClick = onNavigateBack,
+            style = CyberButtonStyle.OUTLINED,
+            modifier = Modifier.weight(1f),
+          ) {
+            Text("Return Home")
+          }
         }
       }
     }

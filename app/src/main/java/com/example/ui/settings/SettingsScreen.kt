@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -79,6 +80,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.data.AppSettings
+import com.example.runtime.BatteryOptimizationHelper
 import com.example.ui.components.CyberButton
 import com.example.ui.components.CyberButtonStyle
 import com.example.ui.components.CyberCard
@@ -635,6 +637,41 @@ private fun MaintenanceSettingsCard(
           Spacer(modifier = Modifier.width(6.dp))
           Text("Reset")
         }
+      }
+
+      val context = LocalContext.current
+      val isBatteryUnrestricted = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+      CyberButton(
+        onClick = {
+          if (!isBatteryUnrestricted) {
+            BatteryOptimizationHelper.createIgnoreBatteryOptimizationsIntent(context)?.let { intent ->
+              runCatching { context.startActivity(intent) }
+            }
+          }
+        },
+        enabled = !isBatteryUnrestricted,
+        style = CyberButtonStyle.OUTLINED,
+        modifier = Modifier.fillMaxWidth().testTag("settings_battery_protection_button"),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.BatteryChargingFull,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text =
+            if (isBatteryUnrestricted) stringResource(R.string.settings_battery_protection_granted)
+            else stringResource(R.string.settings_battery_protection_title)
+        )
+      }
+
+      if (!isBatteryUnrestricted) {
+        Text(
+          text = stringResource(R.string.settings_battery_protection_prompt),
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
 
       CyberButton(

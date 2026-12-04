@@ -1,8 +1,11 @@
 package com.example.ui.create
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Visibility
@@ -75,11 +79,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.R
 import com.example.model.DesktopOption
-import com.example.model.DistroOption
+import com.example.model.DistroCatalogEntry
 import com.example.model.EnvironmentConfig
 import com.example.ui.components.CyberButton
 import com.example.ui.components.CyberButtonStyle
@@ -104,6 +109,9 @@ fun CreateEnvironmentScreen(
   val snackbarHostState = remember { SnackbarHostState() }
   val context = LocalContext.current
 
+  val notificationLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
   val tarballPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) {
@@ -117,6 +125,17 @@ fun CreateEnvironmentScreen(
         viewModel.onLocalTarballSelected(uri, displayName)
       }
     }
+
+  val submitCreation = {
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED
+    ) {
+      runCatching { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    }
+    viewModel.createEnvironment(config)
+  }
 
   LaunchedEffect(uiState.createdEnvironmentId) {
     if (uiState.createdEnvironmentId != null) {
@@ -197,10 +216,17 @@ fun CreateEnvironmentScreen(
                 .padding(bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
           ) {
-            DistroSection(
-              availableDistros = uiState.availableDistros,
-              selectedDistro = config.distro,
-              onSelectDistro = viewModel::onSelectDistro,
+            DistroCatalogSection(
+              availableDistros = uiState.availableCatalogDistros,
+              selectedDistroId = config.distroId,
+              onSelectDistro = viewModel::onSelectCatalogDistro,
+            )
+            TargetArchSection(
+              availableArchs = uiState.availableArchs,
+              hostAbis = uiState.hostAbis,
+              selectedArch = config.targetArch,
+              qemuNotice = uiState.qemuNotice,
+              onSelectArch = viewModel::onSelectTargetArch,
             )
             IdentitySection(
               config = config,
@@ -224,7 +250,7 @@ fun CreateEnvironmentScreen(
             DesktopDropdownSection(
               selectedDesktop = config.desktop,
               availableDesktops = uiState.availableDesktops,
-              isDesktopSupportedForDistro = uiState.isDesktopSupportedForDistro,
+              isDesktopSupportedForDistro = uiState.isDesktopSupportedForSelected,
               expanded = desktopExpanded,
               onExpandedChange = { desktopExpanded = it },
               onSelectDesktop = {
@@ -239,8 +265,12 @@ fun CreateEnvironmentScreen(
             )
             RootfsSourceSection(
               sourceMode = uiState.sourceMode,
+              customUrl = config.customRootfsUrl,
+              customSha256 = config.customSha256,
               selectedTarballName = uiState.selectedTarballName,
               onSelectSourceMode = viewModel::onSelectSourceMode,
+              onCustomUrlChange = viewModel::onCustomUrlChange,
+              onCustomSha256Change = viewModel::onCustomSha256Change,
               onPickTarball = {
                 tarballPicker.launch(
                   arrayOf("*/*", "application/x-tar", "application/gzip", "application/x-xz")
@@ -251,7 +281,8 @@ fun CreateEnvironmentScreen(
               estimatedDownloadSize = uiState.estimatedDownloadSize,
               estimatedDiskSize = uiState.estimatedDiskSize,
             )
-            CreateSubmitButton(onClick = { viewModel.createEnvironment(config) })
+            NonRootKernelBanner()
+            CreateSubmitButton(onClick = submitCreation)
           }
         }
       } else {
@@ -264,10 +295,17 @@ fun CreateEnvironmentScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
           ) {
-            DistroSection(
-              availableDistros = uiState.availableDistros,
-              selectedDistro = config.distro,
-              onSelectDistro = viewModel::onSelectDistro,
+            DistroCatalogSection(
+              availableDistros = uiState.availableCatalogDistros,
+              selectedDistroId = config.distroId,
+              onSelectDistro = viewModel::onSelectCatalogDistro,
+            )
+            TargetArchSection(
+              availableArchs = uiState.availableArchs,
+              hostAbis = uiState.hostAbis,
+              selectedArch = config.targetArch,
+              qemuNotice = uiState.qemuNotice,
+              onSelectArch = viewModel::onSelectTargetArch,
             )
             IdentitySection(
               config = config,
@@ -281,7 +319,7 @@ fun CreateEnvironmentScreen(
             DesktopDropdownSection(
               selectedDesktop = config.desktop,
               availableDesktops = uiState.availableDesktops,
-              isDesktopSupportedForDistro = uiState.isDesktopSupportedForDistro,
+              isDesktopSupportedForDistro = uiState.isDesktopSupportedForSelected,
               expanded = desktopExpanded,
               onExpandedChange = { desktopExpanded = it },
               onSelectDesktop = {
@@ -296,8 +334,12 @@ fun CreateEnvironmentScreen(
             )
             RootfsSourceSection(
               sourceMode = uiState.sourceMode,
+              customUrl = config.customRootfsUrl,
+              customSha256 = config.customSha256,
               selectedTarballName = uiState.selectedTarballName,
               onSelectSourceMode = viewModel::onSelectSourceMode,
+              onCustomUrlChange = viewModel::onCustomUrlChange,
+              onCustomSha256Change = viewModel::onCustomSha256Change,
               onPickTarball = {
                 tarballPicker.launch(
                   arrayOf("*/*", "application/x-tar", "application/gzip", "application/x-xz")
@@ -308,7 +350,8 @@ fun CreateEnvironmentScreen(
               estimatedDownloadSize = uiState.estimatedDownloadSize,
               estimatedDiskSize = uiState.estimatedDiskSize,
             )
-            CreateSubmitButton(onClick = { viewModel.createEnvironment(config) })
+            NonRootKernelBanner()
+            CreateSubmitButton(onClick = submitCreation)
             Spacer(modifier = Modifier.height(12.dp))
           }
         }
@@ -328,10 +371,10 @@ fun CreateEnvironmentScreen(
 }
 
 @Composable
-private fun DistroSection(
-  availableDistros: List<DistroOption>,
-  selectedDistro: DistroOption,
-  onSelectDistro: (DistroOption) -> Unit,
+private fun DistroCatalogSection(
+  availableDistros: List<DistroCatalogEntry>,
+  selectedDistroId: String,
+  onSelectDistro: (DistroCatalogEntry) -> Unit,
 ) {
   SectionBlock(title = stringResource(R.string.create_section_distro)) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -340,17 +383,86 @@ private fun DistroSection(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-          rowDistros.forEach { distro ->
-            DistroCard(
-              distro = distro,
-              selected = selectedDistro == distro,
-              onClick = { onSelectDistro(distro) },
+          rowDistros.forEach { entry ->
+            DistroCatalogCard(
+              entry = entry,
+              selected = selectedDistroId == entry.id,
+              onClick = { onSelectDistro(entry) },
               modifier = Modifier.weight(1f),
             )
           }
           if (rowDistros.size == 1) {
             Spacer(modifier = Modifier.weight(1f))
           }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TargetArchSection(
+  availableArchs: List<String>,
+  hostAbis: List<String>,
+  selectedArch: String,
+  qemuNotice: String?,
+  onSelectArch: (String) -> Unit,
+) {
+  SectionBlock(title = stringResource(R.string.create_section_arch)) {
+    FlowRow(
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      availableArchs.forEach { arch ->
+        val selected = selectedArch == arch
+        val native = arch in hostAbis
+        FilterChip(
+          selected = selected,
+          onClick = { onSelectArch(arch) },
+          label = {
+            Text(
+              text = if (native) arch else "$arch (QEMU -q)",
+              style = MaterialTheme.typography.labelMedium,
+            )
+          },
+          leadingIcon =
+            if (selected) {
+              {
+                Icon(
+                  imageVector = Icons.Outlined.Check,
+                  contentDescription = null,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            } else null,
+          modifier = Modifier.testTag("arch_chip_$arch"),
+        )
+      }
+    }
+    if (!qemuNotice.isNullOrBlank()) {
+      Surface(
+        shape = CyberCutShape(8.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.3f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth().testTag("create_qemu_notice"),
+      ) {
+        Row(
+          modifier = Modifier.padding(10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Info,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = qemuNotice,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
         }
       }
     }
@@ -456,7 +568,7 @@ private fun DesktopDropdownSection(
         }
       }
     }
-    if (!isDesktopSupportedForDistro && selectedDesktop == DesktopOption.XFCE) {
+    if (!isDesktopSupportedForDistro && selectedDesktop != DesktopOption.NONE) {
       Surface(
         shape = CyberCutShape(8.dp),
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
@@ -475,7 +587,7 @@ private fun DesktopDropdownSection(
             modifier = Modifier.size(16.dp),
           )
           Text(
-            text = "Automated TigerVNC/XFCE/noVNC desktop provisioning is officially supported on Ubuntu and Debian.",
+            text = "Ensure TigerVNC, ${selectedDesktop.displayName}, and noVNC are available inside this distribution's package repository.",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurface,
           )
@@ -523,71 +635,62 @@ private fun ExtraPackagesSection(
 @Composable
 private fun RootfsSourceSection(
   sourceMode: RootfsSourceMode,
+  customUrl: String,
+  customSha256: String,
   selectedTarballName: String?,
   onSelectSourceMode: (RootfsSourceMode) -> Unit,
+  onCustomUrlChange: (String) -> Unit,
+  onCustomSha256Change: (String) -> Unit,
   onPickTarball: () -> Unit,
 ) {
   SectionBlock(title = stringResource(R.string.create_section_source)) {
     Row(
       modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      val httpsSelected = sourceMode == RootfsSourceMode.OFFICIAL_HTTPS
-      CyberCard(
-        modifier = Modifier.weight(1f).testTag("create_source_https"),
-        cutSize = 10.dp,
-        containerColor =
-          if (httpsSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
-          else MaterialTheme.colorScheme.surface,
-        highlighted = httpsSelected,
+      SourceModeCard(
+        selected = sourceMode == RootfsSourceMode.OFFICIAL_HTTPS,
+        icon = Icons.Outlined.CloudDownload,
+        label = stringResource(R.string.create_source_https),
+        testTag = "create_source_https",
         onClick = { onSelectSourceMode(RootfsSourceMode.OFFICIAL_HTTPS) },
-      ) {
-        Row(
-          modifier = Modifier.padding(12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Outlined.CloudDownload,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(18.dp),
-          )
-          Text(
-            text = stringResource(R.string.create_source_https),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-          )
-        }
-      }
-
-      val tarSelected = sourceMode == RootfsSourceMode.LOCAL_TARBALL
-      CyberCard(
-        modifier = Modifier.weight(1f).testTag("create_source_tarball"),
-        cutSize = 10.dp,
-        containerColor =
-          if (tarSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
-          else MaterialTheme.colorScheme.surface,
-        highlighted = tarSelected,
+        modifier = Modifier.weight(1f),
+      )
+      SourceModeCard(
+        selected = sourceMode == RootfsSourceMode.CUSTOM_URL,
+        icon = Icons.Outlined.Link,
+        label = stringResource(R.string.create_source_custom_url),
+        testTag = "create_source_custom_url",
+        onClick = { onSelectSourceMode(RootfsSourceMode.CUSTOM_URL) },
+        modifier = Modifier.weight(1f),
+      )
+      SourceModeCard(
+        selected = sourceMode == RootfsSourceMode.LOCAL_TARBALL,
+        icon = Icons.Outlined.FolderOpen,
+        label = stringResource(R.string.create_source_tarball),
+        testTag = "create_source_tarball",
         onClick = { onSelectSourceMode(RootfsSourceMode.LOCAL_TARBALL) },
-      ) {
-        Row(
-          modifier = Modifier.padding(12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Outlined.FolderOpen,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(18.dp),
-          )
-          Text(
-            text = stringResource(R.string.create_source_tarball),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-          )
-        }
+        modifier = Modifier.weight(1f),
+      )
+    }
+
+    if (sourceMode == RootfsSourceMode.CUSTOM_URL) {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedTextField(
+          value = customUrl,
+          onValueChange = onCustomUrlChange,
+          label = { Text(stringResource(R.string.create_custom_url_label)) },
+          singleLine = true,
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+          modifier = Modifier.fillMaxWidth().testTag("create_custom_url_input"),
+        )
+        OutlinedTextField(
+          value = customSha256,
+          onValueChange = onCustomSha256Change,
+          label = { Text(stringResource(R.string.create_custom_sha_label)) },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("create_custom_sha_input"),
+        )
       }
     }
 
@@ -627,6 +730,46 @@ private fun RootfsSourceSection(
 }
 
 @Composable
+private fun SourceModeCard(
+  selected: Boolean,
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  label: String,
+  testTag: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  CyberCard(
+    modifier = modifier.testTag(testTag),
+    cutSize = 10.dp,
+    containerColor =
+      if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+      else MaterialTheme.colorScheme.surface,
+    highlighted = selected,
+    onClick = onClick,
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
 private fun FootprintEstimateSection(
   estimatedDownloadSize: String,
   estimatedDiskSize: String,
@@ -658,6 +801,34 @@ private fun FootprintEstimateSection(
 }
 
 @Composable
+private fun NonRootKernelBanner() {
+  Surface(
+    shape = CyberCutShape(8.dp),
+    color = MaterialTheme.colorScheme.surfaceContainer,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier.fillMaxWidth().testTag("create_nonroot_kernel_banner"),
+  ) {
+    Row(
+      modifier = Modifier.padding(12.dp),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.Info,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text = stringResource(R.string.create_nonroot_kernel_note),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+  }
+}
+
+@Composable
 private fun CreateSubmitButton(onClick: () -> Unit) {
   CyberButton(
     onClick = onClick,
@@ -683,14 +854,14 @@ private fun SectionBlock(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun DistroCard(
-  distro: DistroOption,
+private fun DistroCatalogCard(
+  entry: DistroCatalogEntry,
   selected: Boolean,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   CyberCard(
-    modifier = modifier.testTag("distro_card_${distro.id}"),
+    modifier = modifier.testTag("distro_card_${entry.id}"),
     cutSize = 11.dp,
     containerColor =
       if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
@@ -705,13 +876,13 @@ private fun DistroCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(
-          text = distro.badgeCode,
+          text = entry.badgeCode,
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.primary,
           fontWeight = FontWeight.Bold,
         )
         Text(
-          text = distro.versionTag,
+          text = entry.versionTag,
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
@@ -719,14 +890,14 @@ private fun DistroCard(
         )
       }
       Text(
-        text = distro.displayName,
+        text = entry.displayName,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.onSurface,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
       Text(
-        text = distro.tagline,
+        text = entry.tagline,
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         maxLines = 2,

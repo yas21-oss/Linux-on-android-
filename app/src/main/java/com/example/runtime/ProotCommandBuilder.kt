@@ -15,6 +15,8 @@ data class ProotLaunchSpec(
   val libStageDir: File,
   val homeInGuest: String,
   val resolvedShell: String,
+  val qemuBinaryUsed: File? = null,
+  val usingRootChroot: Boolean = false,
 ) {
   fun envArray(): Array<String> = envMap.entries.map { "${it.key}=${it.value}" }.toTypedArray()
 }
@@ -134,35 +136,18 @@ object ProotCommandBuilder {
     val safeHost = Sanitizer.sanitizeHostname(env.hostname)
     val homeInGuest = if (safeUser == "root") "/root" else "/home/$safeUser"
     val shell = resolveContainerShell(rootfs, preferredShell)
+    val targetCmd = guestCommand ?: listOf(shell, "-l")
 
-    val targetCmd =
-      guestCommand
-        ?: listOf(shell, "-l")
-
-    val argv =
-      buildList {
-        add(binaryStatus.prootBinary.absolutePath)
-        add("--kill-on-exit")
-        add("-0")
-        add("-r")
-        add(rootfs.absolutePath)
-        add("-w")
-        add(homeInGuest)
-        add("-b")
-        add("/dev")
-        add("-b")
-        add("/dev/urandom:/dev/random")
-        add("-b")
-        add("/proc")
-        add("-b")
-        add("/sys")
-        add("-b")
-        add("${tmpDir.absolutePath}:/tmp")
-        add("-b")
-        add("${shmDir.absolutePath}:/dev/shm")
-        add("-b")
-        add("${pidsDir.absolutePath}:/run/yas-pids")
-        addAll(targetCmd)
+    val guestArch = Sanitizer.sanitizeTargetArch(env.targetArch, binaryStatus.primaryAbi)
+    val needsQemu = binaryStatus.requiresQemuFor(guestArch)
+    val qemuBinary =
+      if (needsQemu) {
+        binaryStatus.qemuBinaryFor(guestArch)
+          ?: throw IllegalStateException(
+            "Cross-architecture container ($guestArch on ${binaryStatus.primaryAbi}) requires bundled ${ProotBinaryResolver.expectedQemuLibName(guestArch)} in jniLibs/${binaryStatus.primaryAbi}/."
+          )
+      } else {
+        null
       }
 
     val envMap =
@@ -187,6 +172,68 @@ object ProotCommandBuilder {
       envMap["DISPLAY"] = ":$displayPort"
     }
 
+    val rootCap = if (settings.useRootChroot) RootCapabilityDetector.detect() else null
+    if (settings.useRootChroot && rootCap?.isRootDetected == true && rootCap.suBinaryPath != null && qemuBinary == null) {
+      val rootfsPath = Sanitizer.shellSingleQuote(rootfs.absolutePath)
+      val pidsPath = Sanitizer.shellSingleQuote(pidsDir.absolutePath)
+      val shmPath = Sanitizer.shellSingleQuote(shmDir.absolutePath)
+      val quotedArgs = targetCmd.joinToString(" ") { Sanitizer.shellSingleQuote(it) }
+      val chrootScript =
+        """
+        mkdir -p $rootfsPath/proc $rootfsPath/sys $rootfsPath/dev $rootfsPath/dev/pts $rootfsPath/dev/shm $rootfsPath/run/yas-pids
+        mountpoint -q $rootfsPath/proc || mount -t proc proc $rootfsPath/proc
+        mountpoint -q $rootfsPath/sys || mount -t sysfs sysfs $rootfsPath/sys
+        mountpoint -q $rootfsPath/dev || mount --bind /dev $rootfsPath/dev
+        mountpoint -q $rootfsPath/dev/pts || mount --bind /dev/pts $rootfsPath/dev/pts
+        mountpoint -q $rootfsPath/dev/shm || mount --bind $shmPath $rootfsPath/dev/shm
+        mountpoint -q $rootfsPath/run/yas-pids || mount --bind $pidsPath $rootfsPath/run/yas-pids
+        exec chroot $rootfsPath /usr/bin/env -i HOME=${Sanitizer.shellSingleQuote(homeInGuest)} TERM=xterm-256color PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin SHELL=${Sanitizer.shellSingleQuote(shell)} LANG=C.UTF-8 $quotedArgs
+        """.trimIndent()
+
+      return ProotLaunchSpec(
+        executable = rootCap.suBinaryPath,
+        argv = listOf(rootCap.suBinaryPath, "-c", chrootScript),
+        envMap = envMap,
+        workingDir = rootfs,
+        rootfsDir = rootfs,
+        libStageDir = libStageDir,
+        homeInGuest = homeInGuest,
+        resolvedShell = shell,
+        qemuBinaryUsed = null,
+        usingRootChroot = true,
+      )
+    }
+
+    val argv =
+      buildList {
+        add(binaryStatus.prootBinary.absolutePath)
+        add("--kill-on-exit")
+        if (qemuBinary != null) {
+          add("-q")
+          add(qemuBinary.absolutePath)
+        }
+        add("-0")
+        add("-r")
+        add(rootfs.absolutePath)
+        add("-w")
+        add(homeInGuest)
+        add("-b")
+        add("/dev")
+        add("-b")
+        add("/dev/urandom:/dev/random")
+        add("-b")
+        add("/proc")
+        add("-b")
+        add("/sys")
+        add("-b")
+        add("${tmpDir.absolutePath}:/tmp")
+        add("-b")
+        add("${shmDir.absolutePath}:/dev/shm")
+        add("-b")
+        add("${pidsDir.absolutePath}:/run/yas-pids")
+        addAll(targetCmd)
+      }
+
     return ProotLaunchSpec(
       executable = binaryStatus.prootBinary.absolutePath,
       argv = argv,
@@ -196,6 +243,8 @@ object ProotCommandBuilder {
       libStageDir = libStageDir,
       homeInGuest = homeInGuest,
       resolvedShell = shell,
+      qemuBinaryUsed = qemuBinary,
+      usingRootChroot = false,
     )
   }
 }

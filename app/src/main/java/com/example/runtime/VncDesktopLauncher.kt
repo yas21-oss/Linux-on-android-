@@ -3,8 +3,8 @@ package com.example.runtime
 import android.content.Context
 import com.example.data.EnvironmentRepository
 import com.example.logging.AppLogger
+import com.example.model.DesktopOption
 import com.example.model.DesktopResolutionPreset
-import com.example.model.DistroOption
 import com.example.model.EnvironmentSettings
 import com.example.model.LinuxEnvironment
 import java.io.File
@@ -22,9 +22,15 @@ sealed interface DesktopLaunchResult {
     val vncPort: Int,
     val novncPort: Int,
     val geometry: String,
+    val desktopName: String,
   ) : DesktopLaunchResult
 
   data class MissingBinaries(val status: ProotBinaryStatus.Missing) : DesktopLaunchResult
+
+  data class NotReady(
+    val environmentName: String,
+    val installState: RootfsInstallState?,
+  ) : DesktopLaunchResult
 
   data class Error(val message: String) : DesktopLaunchResult
 }
@@ -48,16 +54,10 @@ class VncDesktopLauncher(private val context: Context) {
       }
       val ready = binaryStatus as ProotBinaryStatus.Ready
 
-      if (!env.installed) {
-        return@withContext DesktopLaunchResult.Error(
-          "Rootfs for \"${env.name}\" is not installed yet. Install it from Home first."
-        )
-      }
-
-      if (!DistroCatalog.isDesktopOfficiallySupported(env.distro)) {
-        return@withContext DesktopLaunchResult.Error(
-          "Graphical XFCE/TigerVNC/noVNC desktop automation is officially supported on Ubuntu and Debian. Selected distro: ${env.distro.displayName}."
-        )
+      val installer = RootfsInstaller.getInstance(appContext)
+      val activeInstall = installer.installStates.value[safeId]
+      if (!env.isReady || !installer.isEnvironmentReady(safeId)) {
+        return@withContext DesktopLaunchResult.NotReady(env.name, activeInstall)
       }
 
       val runtimeManager = EnvironmentRuntimeManager.getInstance(appContext)
@@ -69,6 +69,8 @@ class VncDesktopLauncher(private val context: Context) {
       }
 
       val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
+      val effectiveDesktop =
+        if (env.desktop == DesktopOption.NONE) DesktopOption.XFCE else env.desktop
       val displayNum = ((safeId.hashCode() and 0x7FFFFFFF) % 40) + 1
       val vncPort = 5900 + displayNum
       val novncPort = 6080 + displayNum
@@ -79,14 +81,21 @@ class VncDesktopLauncher(private val context: Context) {
       // Reuse already running session if noVNC port responds
       if (isLoopbackPortOpen(novncPort)) {
         runtimeManager.registerDesktopRunning(safeId)
-        return@withContext DesktopLaunchResult.Ready(novncUrl, vncPort, novncPort, geometry)
+        return@withContext DesktopLaunchResult.Ready(
+          novncUrl = novncUrl,
+          vncPort = vncPort,
+          novncPort = novncPort,
+          geometry = geometry,
+          desktopName = effectiveDesktop.displayName,
+        )
       }
 
       val rootfs = repo.rootfsDir(safeId)
-      val needsInstall = !areDesktopPackagesInstalled(rootfs)
+      val needsInstall = !areDesktopPackagesInstalled(rootfs, effectiveDesktop)
       if (needsInstall) {
-        onProgress("Provisioning xfce4, tigervnc, and noVNC via apt-get...")
-        val installOutcome = installDesktopPackages(repo, ready, env, settings, onProgress)
+        onProgress("Provisioning ${effectiveDesktop.displayName}, TigerVNC, and noVNC...")
+        val installOutcome =
+          installDesktopPackages(repo, ready, env, settings, effectiveDesktop, onProgress)
         if (installOutcome != null) {
           return@withContext DesktopLaunchResult.Error(installOutcome)
         }
@@ -99,6 +108,7 @@ class VncDesktopLauncher(private val context: Context) {
           ready = ready,
           env = env,
           settings = settings,
+          desktop = effectiveDesktop,
           displayNum = displayNum,
           vncPort = vncPort,
           novncPort = novncPort,
@@ -108,7 +118,6 @@ class VncDesktopLauncher(private val context: Context) {
         return@withContext DesktopLaunchResult.Error(spawnError)
       }
 
-      // Poll up to 12 seconds for websockify to listen on 127.0.0.1
       var readySocket = false
       repeat(24) {
         if (isLoopbackPortOpen(novncPort)) {
@@ -126,8 +135,17 @@ class VncDesktopLauncher(private val context: Context) {
       }
 
       runtimeManager.registerDesktopRunning(safeId)
-      AppLogger.info("Desktop", "XFCE/noVNC active for $safeId at 127.0.0.1:$novncPort ($geometry)")
-      DesktopLaunchResult.Ready(novncUrl, vncPort, novncPort, geometry)
+      AppLogger.info(
+        "Desktop",
+        "${effectiveDesktop.displayName}/noVNC active for $safeId at 127.0.0.1:$novncPort ($geometry)",
+      )
+      DesktopLaunchResult.Ready(
+        novncUrl = novncUrl,
+        vncPort = vncPort,
+        novncPort = novncPort,
+        geometry = geometry,
+        desktopName = effectiveDesktop.displayName,
+      )
     }
 
   fun stopDesktop(environmentId: String) {
@@ -137,17 +155,34 @@ class VncDesktopLauncher(private val context: Context) {
     AppLogger.info("Desktop", "Stopped VNC/noVNC processes for $safeId")
   }
 
-  private fun areDesktopPackagesInstalled(rootfs: File): Boolean {
+  private fun areDesktopPackagesInstalled(rootfs: File, desktop: DesktopOption): Boolean {
     val hasXvnc =
-      File(rootfs, "usr/bin/Xtigervnc").exists() ||
-        File(rootfs, "usr/bin/Xvnc").exists() ||
-        File(rootfs, "usr/bin/vncserver").exists()
-    val hasXfce = File(rootfs, "usr/bin/xfce4-session").exists() || File(rootfs, "usr/bin/startxfce4").exists()
-    val hasWebsockify = File(rootfs, "usr/bin/websockify").exists()
+      listOf("usr/bin/Xtigervnc", "usr/bin/Xvnc", "usr/bin/vncserver").any {
+        File(rootfs, it).exists()
+      }
+    val hasDe =
+      when (desktop) {
+        DesktopOption.LXDE ->
+          listOf("usr/bin/startlxde", "usr/bin/lxsession", "usr/bin/openbox").any {
+            File(rootfs, it).exists()
+          }
+        DesktopOption.XFCE,
+        DesktopOption.NONE ->
+          listOf("usr/bin/xfce4-session", "usr/bin/startxfce4").any {
+            File(rootfs, it).exists()
+          }
+      }
+    val hasWebsockify =
+      listOf("usr/bin/websockify", "usr/local/bin/websockify").any {
+        File(rootfs, it).exists()
+      }
     val hasNovnc =
-      File(rootfs, "usr/share/novnc/vnc.html").exists() ||
-        File(rootfs, "usr/share/novnc/vnc_lite.html").exists()
-    return hasXvnc && hasXfce && hasWebsockify && hasNovnc
+      listOf(
+        "usr/share/novnc/vnc.html",
+        "usr/share/novnc/vnc_lite.html",
+        "usr/share/webapps/novnc/vnc.html",
+      ).any { File(rootfs, it).exists() }
+    return hasXvnc && hasDe && hasWebsockify && hasNovnc
   }
 
   private fun installDesktopPackages(
@@ -155,14 +190,56 @@ class VncDesktopLauncher(private val context: Context) {
     ready: ProotBinaryStatus.Ready,
     env: LinuxEnvironment,
     settings: EnvironmentSettings,
+    desktop: DesktopOption,
     onProgress: (String) -> Unit,
   ): String? {
+    val rootfs = repo.rootfsDir(env.id)
+    val isLxde = desktop == DesktopOption.LXDE
+
     val script =
-      """
-      export DEBIAN_FRONTEND=noninteractive
-      apt-get update && apt-get install -y --no-install-recommends \
-        xfce4 xfce4-terminal dbus-x11 tigervnc-standalone-server novnc websockify
-      """.trimIndent()
+      when {
+        File(rootfs, "usr/bin/apt-get").exists() -> {
+          val dePkgs = if (isLxde) "lxde-core lxterminal openbox" else "xfce4 xfce4-terminal"
+          """
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update && apt-get install -y --no-install-recommends \
+            $dePkgs dbus-x11 tigervnc-standalone-server novnc websockify
+          """.trimIndent()
+        }
+        File(rootfs, "usr/bin/pacman").exists() -> {
+          val dePkgs = if (isLxde) "lxde lxterminal" else "xfce4 xfce4-terminal"
+          """
+          pacman -Sy --noconfirm $dePkgs tigervnc novnc python-websockify dbus
+          """.trimIndent()
+        }
+        File(rootfs, "sbin/apk").exists() -> {
+          val dePkgs = if (isLxde) "lxpanel pcmanfm openbox lxterminal" else "xfce4 xfce4-terminal"
+          """
+          apk update && apk add --no-cache $dePkgs dbus tigervnc novnc websockify
+          """.trimIndent()
+        }
+        File(rootfs, "usr/bin/dnf").exists() -> {
+          val dePkgs = if (isLxde) "lxde-common lxpanel lxsession lxterminal" else "xfce4-session xfce4-panel xfwm4 xfce4-terminal"
+          """
+          dnf install -y $dePkgs tigervnc-server novnc python3-websockify dbus-x11
+          """.trimIndent()
+        }
+        File(rootfs, "usr/bin/zypper").exists() -> {
+          val dePkgs = if (isLxde) "lxde-common lxpanel lxsession lxterminal" else "xfce4-session xfce4-panel xfwm4 xfce4-terminal"
+          """
+          zypper --non-interactive install $dePkgs tigervnc novnc python3-websockify dbus-1-x11
+          """.trimIndent()
+        }
+        File(rootfs, "usr/bin/xbps-install").exists() -> {
+          val dePkgs = if (isLxde) "lxde lxterminal" else "xfce4 xfce4-terminal"
+          """
+          xbps-install -Syu && xbps-install -y $dePkgs tigervnc novnc websockify dbus
+          """.trimIndent()
+        }
+        else -> {
+          return "Could not detect a supported package manager (apt-get, pacman, apk, dnf, zypper, xbps) inside ${env.name}."
+        }
+      }
 
     val spec =
       ProotCommandBuilder.buildSpec(
@@ -199,7 +276,7 @@ class VncDesktopLauncher(private val context: Context) {
         "Timed out installing desktop packages inside ${env.name}"
       } else if (code != 0) {
         val tail = tailLines.joinToString("\n").takeLast(400)
-        "apt-get desktop install failed (exit=$code):\n$tail"
+        "Desktop package install failed (exit=$code):\n$tail"
       } else {
         null
       }
@@ -213,12 +290,20 @@ class VncDesktopLauncher(private val context: Context) {
     ready: ProotBinaryStatus.Ready,
     env: LinuxEnvironment,
     settings: EnvironmentSettings,
+    desktop: DesktopOption,
     displayNum: Int,
     vncPort: Int,
     novncPort: Int,
     geometry: String,
   ): String? {
     stopDesktop(env.id)
+
+    val deStartCmd =
+      when (desktop) {
+        DesktopOption.LXDE -> "if command -v startlxde >/dev/null 2>&1; then exec startlxde; else openbox-session & exec lxpanel; fi"
+        DesktopOption.XFCE,
+        DesktopOption.NONE -> "exec startxfce4"
+      }
 
     val launchScript =
       """
@@ -229,15 +314,21 @@ class VncDesktopLauncher(private val context: Context) {
 #!/bin/sh
 unset SESSION_MANAGER
 unset DBUS_SESSION_BUS_ADDRESS
-exec dbus-launch --exit-with-session startxfce4
+if command -v dbus-launch >/dev/null 2>&1; then
+  eval $(dbus-launch --sh-syntax)
+fi
+$deStartCmd
 EOF
       chmod +x "${'$'}HOME/.vnc/xstartup"
-      Xtigervnc :$displayNum -rfbport $vncPort -localhost yes -SecurityTypes None -geometry $geometry -depth 24 >/tmp/xvnc_${displayNum}.log 2>&1 &
+      XVNC_BIN=$(command -v Xtigervnc || command -v Xvnc)
+      "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost yes -SecurityTypes None -geometry $geometry -depth 24 >/tmp/xvnc_${displayNum}.log 2>&1 &
       XVNC_PID=${'$'}!
       echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
       sleep 1
-      DISPLAY=:$displayNum "${'$'}HOME/.vnc/xstartup" >/tmp/xfce_${displayNum}.log 2>&1 &
-      exec websockify --web /usr/share/novnc 127.0.0.1:$novncPort 127.0.0.1:$vncPort >/tmp/websockify_${displayNum}.log 2>&1
+      DISPLAY=:$displayNum "${'$'}HOME/.vnc/xstartup" >/tmp/de_${displayNum}.log 2>&1 &
+      NOVNC_WEB=/usr/share/novnc
+      [ -d /usr/share/webapps/novnc ] && NOVNC_WEB=/usr/share/webapps/novnc
+      exec websockify --web "${'$'}NOVNC_WEB" 127.0.0.1:$novncPort 127.0.0.1:$vncPort >/tmp/websockify_${displayNum}.log 2>&1
       """.trimIndent()
 
     return try {

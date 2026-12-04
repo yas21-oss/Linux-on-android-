@@ -35,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -55,6 +56,7 @@ import com.example.R
 import com.example.model.AutoOpenTarget
 import com.example.model.DesktopResolutionPreset
 import com.example.model.EnvironmentSettings
+import com.example.runtime.RootCapabilityInfo
 import com.example.ui.components.CyberButton
 import com.example.ui.components.CyberButtonStyle
 import com.example.ui.components.CyberCard
@@ -152,6 +154,11 @@ fun EnvironmentSettingsScreen(
             onNameChange = viewModel::onNameChange,
             onDnsServersChange = viewModel::onDnsServersChange,
           )
+          ExecutionAndRootCard(
+            settings = uiState.settings,
+            rootCapability = uiState.rootCapability,
+            onToggleRootChroot = viewModel::onToggleRootChroot,
+          )
         }
 
         Column(
@@ -201,9 +208,65 @@ fun EnvironmentSettingsScreen(
             onStartupCommandChange = viewModel::onStartupCommandChange,
             onSelectAutoOpenTarget = viewModel::onSelectAutoOpenTarget,
           )
+          ExecutionAndRootCard(
+            settings = uiState.settings,
+            rootCapability = uiState.rootCapability,
+            onToggleRootChroot = viewModel::onToggleRootChroot,
+          )
           SaveEnvironmentSettingsButton(onClick = onSaveClick)
           Spacer(modifier = Modifier.height(12.dp))
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ExecutionAndRootCard(
+  settings: EnvironmentSettings,
+  rootCapability: RootCapabilityInfo,
+  onToggleRootChroot: (Boolean) -> Unit,
+) {
+  val view = LocalView.current
+  SettingsSectionGroup(title = stringResource(R.string.env_settings_section_execution)) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+          Text(
+            text = stringResource(R.string.env_settings_root_chroot_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text =
+              if (rootCapability.isRootDetected) {
+                stringResource(
+                  R.string.env_settings_root_chroot_available,
+                  rootCapability.suBinaryPath ?: "su",
+                )
+              } else {
+                stringResource(R.string.env_settings_root_chroot_unavailable)
+              },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        Switch(
+          checked = settings.useRootChroot && rootCapability.isRootDetected,
+          enabled = rootCapability.isRootDetected,
+          onCheckedChange = { enabled ->
+            performLightHaptic(view)
+            onToggleRootChroot(enabled)
+          },
+          modifier = Modifier.testTag("env_settings_root_chroot_switch"),
+        )
       }
     }
   }

@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.EnvironmentRepository
+import com.example.navigation.LinuxBoxRoutes
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.content
@@ -49,10 +50,11 @@ class AiAssistantViewModel : ViewModel() {
         content {
           text(
             "You are a concise Linux systems and PRoot container assistant inside the YAS Android app. " +
-              "Help users with Ubuntu, Debian, Alpine, and Kali Linux shell commands, package managers " +
-              "(apt, apk), XFCE + TigerVNC + websockify troubleshooting, networking/DNS, and bash scripts. " +
+              "Help users with Ubuntu, Debian, Kali, Arch Linux ARM, Alpine, Fedora, openSUSE, and Void Linux shell commands, " +
+              "package managers (apt, pacman, apk, dnf, zypper, xbps), XFCE/LXDE + TigerVNC + noVNC troubleshooting, " +
+              "networking/DNS (/etc/resolv.conf), and bash scripts. " +
               "Keep answers practical and include copyable shell commands in fenced ```sh blocks when helpful. " +
-              "Remember containers run unprivileged under PRoot on Android (no systemd init)."
+              "Remember non-root containers run under PRoot on Android without systemd init and cannot load kernel drivers."
           )
         },
     )
@@ -64,13 +66,13 @@ class AiAssistantViewModel : ViewModel() {
   private var nextMessageId = 1L
 
   fun bindEnvironment(environmentId: String?) {
-    val cleanId = environmentId?.takeIf { it.isNotBlank() }.orEmpty()
+    val cleanId = LinuxBoxRoutes.sanitizeOptionalEnvId(environmentId).orEmpty()
     val env =
       if (cleanId.isNotEmpty()) runCatching { EnvironmentRepository.get().get(cleanId) }.getOrNull()
       else null
     val label =
       if (env != null) {
-        "${env.name} • ${env.distro.displayName} ${env.distro.versionTag} (${env.username}@${env.hostname})"
+        "${env.name} • ${env.distroDisplayName} ${env.distroVersionTag} (${env.targetArch}, ${env.username}@${env.hostname})"
       } else {
         "General Linux Workspace"
       }
@@ -107,7 +109,10 @@ class AiAssistantViewModel : ViewModel() {
     _uiState.update { state ->
       state.copy(
         promptInput = if (overridePrompt == null) "" else state.promptInput,
-        messages = state.messages + userMessage + AiChatMessage(id = assistantId, isUser = false, text = "", isStreaming = true),
+        messages =
+          state.messages +
+            userMessage +
+            AiChatMessage(id = assistantId, isUser = false, text = "", isStreaming = true),
         generationState = AiGenerationState.Loading,
       )
     }
@@ -173,8 +178,10 @@ class AiAssistantViewModel : ViewModel() {
   private fun removePlaceholderMessage(assistantId: Long, errorMessage: String) {
     _uiState.update { state ->
       state.copy(
-        messages = state.messages.filterNot { it.id == assistantId && it.text.isBlank() }
-          .map { msg -> if (msg.id == assistantId) msg.copy(isStreaming = false) else msg },
+        messages =
+          state.messages
+            .filterNot { it.id == assistantId && it.text.isBlank() }
+            .map { msg -> if (msg.id == assistantId) msg.copy(isStreaming = false) else msg },
         generationState = AiGenerationState.Error(errorMessage),
       )
     }

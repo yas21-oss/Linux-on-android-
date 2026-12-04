@@ -9,6 +9,7 @@ sealed interface ProotBinaryStatus {
   val nativeLibDir: String
   val supportedAbis: List<String>
   val hasTermuxPtyNativeLib: Boolean
+  val qemuBinaries: Map<String, File>
 
   val primaryAbi: String
     get() = supportedAbis.firstOrNull() ?: "arm64-v8a"
@@ -21,7 +22,13 @@ sealed interface ProotBinaryStatus {
     val tallocLibrary: File,
     val shmemLibrary: File,
     override val hasTermuxPtyNativeLib: Boolean,
-  ) : ProotBinaryStatus
+    override val qemuBinaries: Map<String, File> = emptyMap(),
+  ) : ProotBinaryStatus {
+    fun requiresQemuFor(guestArch: String): Boolean =
+      ProotBinaryResolver.requiresQemu(supportedAbis, guestArch)
+
+    fun qemuBinaryFor(guestArch: String): File? = qemuBinaries[guestArch]
+  }
 
   data class Missing(
     override val nativeLibDir: String,
@@ -30,6 +37,7 @@ sealed interface ProotBinaryStatus {
     val presentFiles: List<String>,
     val expectedJniLibsPaths: List<String>,
     override val hasTermuxPtyNativeLib: Boolean,
+    override val qemuBinaries: Map<String, File> = emptyMap(),
   ) : ProotBinaryStatus {
     fun toErrorMessage(): String {
       val abi = primaryAbi
@@ -47,14 +55,39 @@ object ProotBinaryResolver {
   const val LIB_ANDROID_SHMEM = "libandroid-shmem.so"
   const val LIB_TERMUX = "libtermux.so"
 
+  private val QEMU_LIB_MAP =
+    mapOf(
+      "x86_64" to "libqemu-x86_64.so",
+      "armeabi-v7a" to "libqemu-arm.so",
+      "arm64-v8a" to "libqemu-aarch64.so",
+    )
+
   val REQUIRED_PROOT_FILES =
     listOf(LIB_PROOT, LIB_PROOT_LOADER, LIB_TALLOC, LIB_ANDROID_SHMEM)
 
+  fun orderedHostAbis(): List<String> {
+    val raw = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    val ordered = LinkedHashSet<String>()
+    if ("arm64-v8a" in raw) ordered.add("arm64-v8a")
+    if ("armeabi-v7a" in raw) ordered.add("armeabi-v7a")
+    raw.forEach { if (it.isNotBlank()) ordered.add(it) }
+    if (ordered.isEmpty()) ordered.add("arm64-v8a")
+    return ordered.toList()
+  }
+
+  fun requiresQemu(hostSupportedAbis: List<String>, guestArch: String): Boolean {
+    if (guestArch.isBlank()) return false
+    return guestArch !in hostSupportedAbis
+  }
+
+  fun expectedQemuLibName(guestArch: String): String =
+    QEMU_LIB_MAP[guestArch] ?: "libqemu-$guestArch.so"
+
   fun resolve(context: Context): ProotBinaryStatus {
-    val appInfo = context.applicationInfo
-    val nativeDir = appInfo.nativeLibraryDir?.let(::File) ?: File(context.filesDir, "missing-native-lib")
-    val abis = Build.SUPPORTED_ABIS?.toList().orEmpty().ifEmpty { listOf("arm64-v8a") }
-    return resolveFromDirectory(nativeDir, abis)
+    val appInfo = context.applicationContext.applicationInfo
+    val nativeDir =
+      appInfo.nativeLibraryDir?.let(::File) ?: File(context.filesDir, "missing-native-lib")
+    return resolveFromDirectory(nativeDir, orderedHostAbis())
   }
 
   fun resolveFromDirectory(nativeDir: File, supportedAbis: List<String>): ProotBinaryStatus {
@@ -65,6 +98,14 @@ object ProotBinaryResolver {
     val talloc = File(nativeDir, LIB_TALLOC)
     val shmem = File(nativeDir, LIB_ANDROID_SHMEM)
     val termux = File(nativeDir, LIB_TERMUX)
+
+    val qemuDetected = LinkedHashMap<String, File>()
+    QEMU_LIB_MAP.forEach { (guestArch, fileName) ->
+      val f = File(nativeDir, fileName)
+      if (f.exists() && f.isFile) {
+        qemuDetected[guestArch] = f
+      }
+    }
 
     val checks =
       listOf(
@@ -80,7 +121,7 @@ object ProotBinaryResolver {
     return if (missing.isEmpty()) {
       AppLogger.debug(
         "ProotResolver",
-        "Resolved all PRoot binaries in ${nativeDir.absolutePath} (abi=$primaryAbi, termuxLib=$hasTermuxLib)",
+        "Resolved all PRoot binaries in ${nativeDir.absolutePath} (abi=$primaryAbi, termuxLib=$hasTermuxLib, qemu=${qemuDetected.keys})",
       )
       ProotBinaryStatus.Ready(
         nativeLibDir = nativeDir.absolutePath,
@@ -90,6 +131,7 @@ object ProotBinaryResolver {
         tallocLibrary = talloc,
         shmemLibrary = shmem,
         hasTermuxPtyNativeLib = hasTermuxLib,
+        qemuBinaries = qemuDetected,
       )
     } else {
       val expectedPaths = missing.map { fileName -> "app/src/main/jniLibs/$primaryAbi/$fileName" }
@@ -104,6 +146,7 @@ object ProotBinaryResolver {
         presentFiles = present,
         expectedJniLibsPaths = expectedPaths,
         hasTermuxPtyNativeLib = hasTermuxLib,
+        qemuBinaries = qemuDetected,
       )
     }
   }

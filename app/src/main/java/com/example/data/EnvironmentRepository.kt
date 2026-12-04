@@ -7,10 +7,12 @@ import com.example.model.DesktopOption
 import com.example.model.DesktopResolutionPreset
 import com.example.model.DistroOption
 import com.example.model.EnvironmentConfig
+import com.example.model.EnvironmentInstallStatus
 import com.example.model.EnvironmentSettings
 import com.example.model.EnvironmentStatus
 import com.example.model.LinuxEnvironment
 import com.example.model.formatMbSize
+import com.example.runtime.DistroCatalog
 import com.example.runtime.Sanitizer
 import java.io.File
 import java.util.UUID
@@ -21,12 +23,13 @@ import org.json.JSONObject
 
 /**
  * Real environment storage. Each environment lives in:
- *   filesDir/envs/<id>/env.json   (metadata + settings)
- *   filesDir/envs/<id>/rootfs/    (Linux filesystem, filled in step 3)
+ *   filesDir/envs/<id>/env.json   (metadata + settings + install status)
+ *   filesDir/envs/<id>/rootfs/    (Linux filesystem)
  * No passwords are stored here.
  */
 class EnvironmentRepository private constructor(context: Context) {
-  private val root = File(context.applicationContext.filesDir, "envs").apply { mkdirs() }
+  private val appContext = context.applicationContext
+  private val root = File(appContext.filesDir, "envs").apply { mkdirs() }
 
   private val _environments = MutableStateFlow<List<LinuxEnvironment>>(emptyList())
   val environments: StateFlow<List<LinuxEnvironment>> = _environments.asStateFlow()
@@ -56,6 +59,19 @@ class EnvironmentRepository private constructor(context: Context) {
     val id = Sanitizer.sanitizeEnvironmentId("env-" + UUID.randomUUID().toString().take(8))
     val safeUsername = Sanitizer.sanitizeUnixUsername(config.username)
     val safeHostname = Sanitizer.sanitizeHostname(config.hostname)
+    val safeDistroId = config.distroId.trim().ifBlank { config.distro.id }
+    val catalogEntry = DistroCatalog.findEntry(appContext, safeDistroId)
+    val displayName =
+      config.distroDisplayName.ifBlank { catalogEntry?.displayName ?: config.distro.displayName }
+    val versionTag =
+      config.distroVersionTag.ifBlank { catalogEntry?.versionTag ?: config.distro.versionTag }
+    val badgeCode =
+      config.distroBadgeCode.ifBlank { catalogEntry?.badgeCode ?: config.distro.badgeCode }
+    val safeArch =
+      Sanitizer.sanitizeTargetArch(config.targetArch, DistroCatalog.primarySupportedAbi())
+    val safeCustomUrl = Sanitizer.sanitizeOptionalHttpUrl(config.customRootfsUrl)
+    val safeCustomSha = Sanitizer.sanitizeOptionalSha256(config.customSha256)
+
     val dir = File(root, id)
     check(dir.mkdirs()) { "Could not create environment folder" }
     rootfsDir(id).mkdirs()
@@ -63,16 +79,23 @@ class EnvironmentRepository private constructor(context: Context) {
       JSONObject()
         .put("id", id)
         .put("name", name)
-        .put("distro", config.distro.id)
+        .put("distro", safeDistroId)
+        .put("distroDisplayName", displayName)
+        .put("distroVersionTag", versionTag)
+        .put("distroBadgeCode", badgeCode)
+        .put("targetArch", safeArch)
+        .put("customRootfsUrl", safeCustomUrl)
+        .put("customSha256", safeCustomSha)
         .put("desktop", config.desktop.name)
         .put("username", safeUsername)
         .put("hostname", safeHostname)
         .put("packages", config.extraPackages.joinToString(","))
         .put("installed", false)
+        .put("installStatus", EnvironmentInstallStatus.NOT_INSTALLED.name)
         .put("createdAt", System.currentTimeMillis())
         .put("settings", settingsToJson(EnvironmentSettings(name = name)))
     File(dir, "env.json").writeText(json.toString(2))
-    AppLogger.info("EnvironmentRepo", "Created environment $id ($name, ${config.distro.id})")
+    AppLogger.info("EnvironmentRepo", "Created environment $id ($name, $safeDistroId, arch=$safeArch)")
     refresh()
     return get(id)!!
   }
@@ -124,11 +147,18 @@ class EnvironmentRepository private constructor(context: Context) {
         .put("id", safeId)
         .put("name", safeName)
         .put("distro", distro.id)
+        .put("distroDisplayName", distro.displayName)
+        .put("distroVersionTag", distro.versionTag)
+        .put("distroBadgeCode", distro.badgeCode)
+        .put("targetArch", DistroCatalog.primarySupportedAbi())
+        .put("customRootfsUrl", "")
+        .put("customSha256", "")
         .put("desktop", desktop.name)
         .put("username", Sanitizer.sanitizeUnixUsername(username))
         .put("hostname", Sanitizer.sanitizeHostname(hostname))
         .put("packages", extraPackages.joinToString(","))
         .put("installed", false)
+        .put("installStatus", EnvironmentInstallStatus.NOT_INSTALLED.name)
         .put("createdAt", System.currentTimeMillis())
         .put("settings", settingsToJson(settings.copy(name = safeName)))
     envJsonFile.writeText(json.toString(2))
@@ -160,11 +190,22 @@ class EnvironmentRepository private constructor(context: Context) {
 
   @Synchronized
   fun markInstalled(id: String, installed: Boolean) {
-    val safeId = Sanitizer.sanitizeEnvironmentId(id)
+    updateInstallStatus(
+      id = id,
+      status =
+        if (installed) EnvironmentInstallStatus.READY
+        else EnvironmentInstallStatus.NOT_INSTALLED,
+    )
+  }
+
+  @Synchronized
+  fun updateInstallStatus(id: String, status: EnvironmentInstallStatus) {
+    val safeId = runCatching { Sanitizer.sanitizeEnvironmentId(id) }.getOrNull() ?: return
     val file = File(File(root, safeId), "env.json")
     if (!file.exists()) return
     val json = JSONObject(file.readText())
-    json.put("installed", installed)
+    json.put("installStatus", status.name)
+    json.put("installed", status == EnvironmentInstallStatus.READY)
     file.writeText(json.toString(2))
     refresh()
   }
@@ -174,22 +215,66 @@ class EnvironmentRepository private constructor(context: Context) {
     if (!file.exists()) return null
     return runCatching {
         val j = JSONObject(file.readText())
-        val installed = j.optBoolean("installed", false)
-        val sizeMb = (dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } / (1024 * 1024)).toInt()
+        val distroId = j.getString("distro")
+        val legacyDistro = DistroOption.fromId(distroId)
+        val catalogEntry = DistroCatalog.findEntry(appContext, distroId)
+        val displayName =
+          j.optString("distroDisplayName", "").ifBlank {
+            catalogEntry?.displayName ?: legacyDistro.displayName
+          }
+        val versionTag =
+          j.optString("distroVersionTag", "").ifBlank {
+            catalogEntry?.versionTag ?: legacyDistro.versionTag
+          }
+        val badgeCode =
+          j.optString("distroBadgeCode", "").ifBlank {
+            catalogEntry?.badgeCode ?: legacyDistro.badgeCode
+          }
+        val targetArch =
+          Sanitizer.sanitizeTargetArch(
+            j.optString("targetArch", ""),
+            DistroCatalog.primarySupportedAbi(),
+          )
+        val customUrl = j.optString("customRootfsUrl", "")
+        val customSha = j.optString("customSha256", "")
+
+        val installedFlag = j.optBoolean("installed", false)
+        val storedStatus =
+          j.optString("installStatus", "").let { raw ->
+            EnvironmentInstallStatus.entries.firstOrNull { it.name == raw }
+          }
+        val resolvedStatus =
+          storedStatus
+            ?: if (installedFlag) EnvironmentInstallStatus.READY else EnvironmentInstallStatus.NOT_INSTALLED
+        val isReady = installedFlag && resolvedStatus == EnvironmentInstallStatus.READY
+        val sizeMb =
+          (dir.walkTopDown().filter { it.isFile }.sumOf { it.length() } / (1024 * 1024)).toInt()
         LinuxEnvironment(
           id = j.getString("id"),
           name = j.getString("name"),
-          distro = DistroOption.fromId(j.getString("distro")),
-          status = EnvironmentStatus.STOPPED, // real running state comes with the engine (step 3)
-          desktop = runCatching { DesktopOption.valueOf(j.getString("desktop")) }.getOrDefault(DesktopOption.NONE),
+          distro = legacyDistro,
+          distroId = distroId,
+          distroDisplayName = displayName,
+          distroVersionTag = versionTag,
+          distroBadgeCode = badgeCode,
+          targetArch = targetArch,
+          customRootfsUrl = customUrl,
+          customSha256 = customSha,
+          status = EnvironmentStatus.STOPPED,
+          installStatus = resolvedStatus,
+          desktop =
+            runCatching { DesktopOption.valueOf(j.getString("desktop")) }
+              .getOrDefault(DesktopOption.NONE),
           username = j.getString("username"),
           hostname = j.getString("hostname"),
-          diskUsageLabel = if (installed) formatMbSize(sizeMb) else "Not installed",
+          diskUsageLabel = if (isReady) formatMbSize(sizeMb) else resolvedStatus.label,
           uptimeLabel = "Stopped",
-          installed = installed,
+          installed = isReady,
         )
       }
-      .onFailure { AppLogger.info("EnvironmentRepo", "Skipping unreadable env at ${dir.name}: ${it.message}") }
+      .onFailure {
+        AppLogger.info("EnvironmentRepo", "Skipping unreadable env at ${dir.name}: ${it.message}")
+      }
       .getOrNull()
   }
 
@@ -199,6 +284,7 @@ class EnvironmentRepository private constructor(context: Context) {
       .put("resolution", s.desktopResolution.name)
       .put("startup", s.startupCommand)
       .put("autoOpen", s.autoOpenOnStart.name)
+      .put("useRootChroot", s.useRootChroot)
 
   private fun settingsFromJson(j: JSONObject): EnvironmentSettings =
     EnvironmentSettings(
@@ -210,12 +296,8 @@ class EnvironmentRepository private constructor(context: Context) {
       autoOpenOnStart =
         runCatching { AutoOpenTarget.valueOf(j.getString("autoOpen")) }
           .getOrDefault(AutoOpenTarget.NOTHING),
+      useRootChroot = j.optBoolean("useRootChroot", false),
     )
-
-  private fun sanitizeName(raw: String): String {
-    val cleaned = raw.trim().lowercase().replace(Regex("[^a-z0-9-]+"), "-").trim('-').take(32)
-    return cleaned.ifBlank { "env" }
-  }
 
   companion object {
     @Volatile private var instance: EnvironmentRepository? = null

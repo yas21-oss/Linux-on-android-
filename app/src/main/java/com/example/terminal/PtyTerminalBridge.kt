@@ -9,11 +9,14 @@ import android.view.inputmethod.InputMethodManager
 import com.example.data.EnvironmentRepository
 import com.example.data.SettingsRepository
 import com.example.logging.AppLogger
+import com.example.model.EnvironmentInstallStatus
 import com.example.model.EnvironmentSettings
 import com.example.runtime.EnvironmentRuntimeManager
 import com.example.runtime.ProotBinaryResolver
 import com.example.runtime.ProotBinaryStatus
 import com.example.runtime.ProotCommandBuilder
+import com.example.runtime.RootfsInstallState
+import com.example.runtime.RootfsInstaller
 import com.example.runtime.Sanitizer
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalSession
@@ -38,6 +41,12 @@ sealed interface PtyConnectionState {
 
   data class MissingBinaries(val status: ProotBinaryStatus.Missing) : PtyConnectionState
 
+  data class Installing(
+    val environmentName: String,
+    val installState: RootfsInstallState?,
+    val installStatus: EnvironmentInstallStatus,
+  ) : PtyConnectionState
+
   data class NotInstalled(val environmentName: String) : PtyConnectionState
 
   data class Exited(val exitCode: Int) : PtyConnectionState
@@ -48,6 +57,7 @@ sealed interface PtyConnectionState {
 class PtyTerminalBridge(context: Context) {
   private val appContext = context.applicationContext
   private val runtimeManager = EnvironmentRuntimeManager.getInstance(appContext)
+  private val installer = RootfsInstaller.getInstance(appContext)
 
   private val _state = MutableStateFlow<PtyConnectionState>(PtyConnectionState.Idle)
   val state: StateFlow<PtyConnectionState> = _state.asStateFlow()
@@ -110,8 +120,22 @@ class PtyTerminalBridge(context: Context) {
     }
     val ready = binaryStatus as ProotBinaryStatus.Ready
 
-    if (!env.installed) {
-      _state.value = PtyConnectionState.NotInstalled(env.name)
+    val liveInstall = installer.installStates.value[safeId]
+    if (liveInstall != null && liveInstall.isActive) {
+      _state.value = PtyConnectionState.Installing(env.name, liveInstall, liveInstall.toInstallStatus())
+      return
+    }
+
+    if (!env.isReady) {
+      if (env.installStatus == EnvironmentInstallStatus.DOWNLOADING ||
+        env.installStatus == EnvironmentInstallStatus.VERIFYING ||
+        env.installStatus == EnvironmentInstallStatus.EXTRACTING ||
+        env.installStatus == EnvironmentInstallStatus.CONFIGURING
+      ) {
+        _state.value = PtyConnectionState.Installing(env.name, liveInstall, env.installStatus)
+      } else {
+        _state.value = PtyConnectionState.NotInstalled(env.name)
+      }
       return
     }
 
@@ -166,7 +190,10 @@ class PtyTerminalBridge(context: Context) {
         tv.attachSession(session)
         tv.onScreenUpdated()
       }
-      AppLogger.info("TerminalPTY", "Connected real PTY for $safeId (shell=${spec.resolvedShell}, pid=$pid)")
+      AppLogger.info(
+        "TerminalPTY",
+        "Connected real PTY for $safeId (shell=${spec.resolvedShell}, pid=$pid, qemu=${spec.qemuBinaryUsed?.name ?: "none"}, root=${spec.usingRootChroot})",
+      )
     } catch (t: Throwable) {
       val msg = "Failed starting Termux PTY session: ${t.message ?: t::class.java.simpleName}"
       AppLogger.error("TerminalPTY", msg, t)

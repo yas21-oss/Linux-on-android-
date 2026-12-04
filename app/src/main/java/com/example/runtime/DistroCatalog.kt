@@ -1,13 +1,21 @@
 package com.example.runtime
 
+import android.content.Context
 import android.os.Build
+import com.example.logging.AppLogger
+import com.example.model.DistroArchArchive
+import com.example.model.DistroCatalogEntry
 import com.example.model.DistroOption
 import java.io.IOException
+import java.net.URI
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class ResolvedDistroArchive(
   val distro: DistroOption,
+  val distroId: String = distro.id,
   val abi: String,
   val url: String,
   val fileName: String,
@@ -16,12 +24,213 @@ data class ResolvedDistroArchive(
 
 object DistroCatalog {
   private const val USER_AGENT = "YAS-Android-LinuxManager/1.0"
+  private const val ASSET_FILE = "distros.json"
 
-  fun isDesktopOfficiallySupported(distro: DistroOption): Boolean =
-    distro == DistroOption.UBUNTU || distro == DistroOption.DEBIAN
+  @Volatile private var cachedEntries: List<DistroCatalogEntry>? = null
 
-  fun primarySupportedAbi(): String =
-    Build.SUPPORTED_ABIS?.firstOrNull()?.takeIf { it.isNotBlank() } ?: "arm64-v8a"
+  fun loadCatalog(context: Context? = null): List<DistroCatalogEntry> {
+    cachedEntries?.let { if (it.isNotEmpty()) return it }
+    val loadedFromAsset =
+      if (context != null) {
+        runCatching {
+            context.applicationContext.assets.open(ASSET_FILE).bufferedReader().use { it.readText() }
+          }
+          .mapCatching { parseCatalogJson(it) }
+          .onFailure { AppLogger.warn("DistroCatalog", "Failed reading $ASSET_FILE: ${it.message}") }
+          .getOrNull()
+      } else {
+        null
+      }
+    val resolved = loadedFromAsset?.takeIf { it.isNotEmpty() } ?: defaultCatalogEntries()
+    if (context != null && loadedFromAsset != null && loadedFromAsset.isNotEmpty()) {
+      cachedEntries = resolved
+    }
+    return resolved
+  }
+
+  fun findEntry(context: Context? = null, distroId: String): DistroCatalogEntry? {
+    val cleanId = distroId.trim()
+    return loadCatalog(context).firstOrNull { it.id.equals(cleanId, ignoreCase = true) }
+  }
+
+  fun parseCatalogJson(rawJson: String): List<DistroCatalogEntry> {
+    val root = JSONObject(rawJson)
+    val array = root.optJSONArray("distros") ?: JSONArray()
+    val list = ArrayList<DistroCatalogEntry>(array.length())
+    for (i in 0 until array.length()) {
+      val obj = array.optJSONObject(i) ?: continue
+      val id = obj.optString("id").trim()
+      val name = obj.optString("name").trim()
+      if (id.isEmpty() || name.isEmpty()) continue
+
+      val desktopArr = obj.optJSONArray("desktopSupport")
+      val desktopSupport =
+        if (desktopArr != null) {
+          (0 until desktopArr.length()).mapNotNull { desktopArr.optString(it)?.lowercase()?.trim() }.toSet()
+        } else {
+          setOf("xfce", "lxde")
+        }
+
+      val archArr = obj.optJSONArray("supportedArchs")
+      val supportedArchs =
+        if (archArr != null && archArr.length() > 0) {
+          (0 until archArr.length()).mapNotNull { archArr.optString(it)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        } else {
+          listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+
+      val archivesObj = obj.optJSONObject("archives")
+      val archives = LinkedHashMap<String, DistroArchArchive>()
+      if (archivesObj != null) {
+        val keys = archivesObj.keys()
+        while (keys.hasNext()) {
+          val abi = keys.next()
+          val archJson = archivesObj.optJSONObject(abi) ?: continue
+          val url = archJson.optString("url").trim()
+          if (url.isNotEmpty()) {
+            val fileName =
+              archJson.optString("fileName").trim().ifEmpty { inferArchiveFileName(id, abi, url) }
+            val sha = archJson.optString("sha256").trim().takeIf { it.isNotEmpty() && it != "null" }
+            val sizeMb = if (archJson.has("sizeMb") && !archJson.isNull("sizeMb")) archJson.optInt("sizeMb") else null
+            archives[abi] = DistroArchArchive(abi = abi, url = url, fileName = fileName, sha256 = sha, sizeMb = sizeMb)
+          }
+        }
+      }
+
+      list.add(
+        DistroCatalogEntry(
+          id = id,
+          displayName = name,
+          versionTag = obj.optString("versionTag", "Latest"),
+          badgeCode = obj.optString("badgeCode", id.take(2).uppercase()),
+          tagline = obj.optString("tagline", ""),
+          packageManager = obj.optString("packageManager", "apt"),
+          defaultShell = obj.optString("defaultShell", "/bin/bash"),
+          desktopSupport = desktopSupport,
+          baseDownloadMb = obj.optInt("baseDownloadMb", 250),
+          baseDiskMb = obj.optInt("baseDiskMb", 900),
+          resolverType = obj.optString("resolverType", "static"),
+          resolverParam = obj.optString("resolverParam", ""),
+          supportedArchs = supportedArchs,
+          archives = archives,
+        )
+      )
+    }
+    return list
+  }
+
+  fun isDesktopOfficiallySupported(distro: DistroOption, context: Context? = null): Boolean {
+    val entry = findEntry(context, distro.id)
+    if (entry != null) return entry.desktopSupport.isNotEmpty()
+    return distro != DistroOption.CUSTOM
+  }
+
+  fun preferredHostAbis(): List<String> {
+    val raw = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    val ordered = LinkedHashSet<String>()
+    if ("arm64-v8a" in raw) ordered.add("arm64-v8a")
+    if ("armeabi-v7a" in raw) ordered.add("armeabi-v7a")
+    raw.forEach { if (it.isNotBlank()) ordered.add(it) }
+    if (ordered.isEmpty()) {
+      ordered.add("arm64-v8a")
+      ordered.add("armeabi-v7a")
+    }
+    return ordered.toList()
+  }
+
+  fun primarySupportedAbi(): String = preferredHostAbis().first()
+
+  fun availableGuestArchs(): List<String> = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+
+  @Throws(IOException::class)
+  fun resolveArchive(
+    client: OkHttpClient,
+    distroId: String,
+    abi: String = primarySupportedAbi(),
+    customUrl: String? = null,
+    customSha256: String? = null,
+    context: Context? = null,
+  ): ResolvedDistroArchive {
+    val trimmedCustom = customUrl?.trim().orEmpty()
+    if (trimmedCustom.isNotEmpty()) {
+      return resolveCustomUrl(
+        distroId = distroId,
+        abi = abi,
+        customUrl = trimmedCustom,
+        customSha256 = customSha256,
+      )
+    }
+
+    val entry = findEntry(context, distroId)
+    if (entry != null) {
+      // 1. Prefer explicit per-arch static entry if resolverType == "static" or arch override exists
+      val staticArch = entry.archives[abi]
+      if (entry.resolverType.equals("static", ignoreCase = true)) {
+        if (staticArch != null) {
+          return ResolvedDistroArchive(
+            distro = entry.toLegacyDistroOption(),
+            distroId = entry.id,
+            abi = abi,
+            url = staticArch.url,
+            fileName = staticArch.fileName,
+            expectedSha256 = staticArch.sha256,
+          )
+        }
+        throw IOException("No archive URL configured in distros.json for ${entry.displayName} ($abi)")
+      }
+
+      return when (entry.resolverType.lowercase()) {
+        "ubuntu_base" -> resolveUbuntuBase2404(client, abi, entry.id)
+        "alpine" -> resolveAlpine320(client, abi, entry.id)
+        "arch" -> {
+          if (staticArch != null) {
+            ResolvedDistroArchive(
+              distro = entry.toLegacyDistroOption(),
+              distroId = entry.id,
+              abi = abi,
+              url = staticArch.url,
+              fileName = staticArch.fileName,
+              expectedSha256 = staticArch.sha256,
+            )
+          } else {
+            resolveLxcRootfs(
+              client = client,
+              distro = entry.toLegacyDistroOption(),
+              distroId = entry.id,
+              distroPath = entry.resolverParam.ifBlank { "archlinux/current" },
+              abi = abi,
+              filePrefix = "archlinux-current",
+            )
+          }
+        }
+        "lxc" ->
+          resolveLxcRootfs(
+            client = client,
+            distro = entry.toLegacyDistroOption(),
+            distroId = entry.id,
+            distroPath = entry.resolverParam,
+            abi = abi,
+            filePrefix = entry.id,
+          )
+        else -> {
+          if (staticArch != null) {
+            ResolvedDistroArchive(
+              distro = entry.toLegacyDistroOption(),
+              distroId = entry.id,
+              abi = abi,
+              url = staticArch.url,
+              fileName = staticArch.fileName,
+              expectedSha256 = staticArch.sha256,
+            )
+          } else {
+            throw IOException("Unsupported resolver '${entry.resolverType}' for ${entry.displayName}")
+          }
+        }
+      }
+    }
+
+    return resolveOfficialArchive(client, DistroOption.fromId(distroId), abi)
+  }
 
   @Throws(IOException::class)
   fun resolveOfficialArchive(
@@ -34,12 +243,57 @@ object DistroCatalog {
       DistroOption.DEBIAN -> resolveDebianBookworm(client, abi)
       DistroOption.ALPINE -> resolveAlpine320(client, abi)
       DistroOption.KALI -> resolveKaliCurrent(client, abi)
+      DistroOption.ARCH -> resolveArchive(client, DistroOption.ARCH.id, abi)
+      DistroOption.FEDORA -> resolveLxcRootfs(client, distro, distro.id, "fedora/41", abi, "fedora-41")
+      DistroOption.OPENSUSE -> resolveLxcRootfs(client, distro, distro.id, "opensuse/tumbleweed", abi, "opensuse")
+      DistroOption.VOID -> resolveLxcRootfs(client, distro, distro.id, "voidlinux/current", abi, "void")
+      DistroOption.CUSTOM -> throw IOException("Custom rootfs requires a valid HTTPS archive URL or local tarball.")
     }
+  }
+
+  @Throws(IOException::class)
+  fun resolveCustomUrl(
+    distroId: String,
+    abi: String,
+    customUrl: String,
+    customSha256: String? = null,
+  ): ResolvedDistroArchive {
+    val parsed = runCatching { URI(customUrl.trim()) }.getOrNull()
+      ?: throw IOException("Invalid custom rootfs URL")
+    val scheme = parsed.scheme?.lowercase().orEmpty()
+    if (scheme != "https" && scheme != "http") {
+      throw IOException("Custom rootfs URL must use https:// (or http:// for LAN mirrors)")
+    }
+    val fileName = inferArchiveFileName(distroId.ifBlank { "custom" }, abi, customUrl)
+    val cleanSha = customSha256?.trim()?.lowercase()?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+    return ResolvedDistroArchive(
+      distro = DistroOption.fromId(distroId),
+      distroId = distroId.ifBlank { DistroOption.CUSTOM.id },
+      abi = abi,
+      url = customUrl.trim(),
+      fileName = fileName,
+      expectedSha256 = cleanSha,
+    )
+  }
+
+  private fun inferArchiveFileName(distroId: String, abi: String, url: String): String {
+    val pathSegment = runCatching { URI(url).path?.substringAfterLast('/') }.getOrNull().orEmpty()
+    val safeSegment = pathSegment.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    if (safeSegment.endsWith(".tar.gz", true) ||
+      safeSegment.endsWith(".tgz", true) ||
+      safeSegment.endsWith(".tar.xz", true) ||
+      safeSegment.endsWith(".txz", true) ||
+      safeSegment.endsWith(".tar", true)
+    ) {
+      return "${distroId}_${abi}_$safeSegment"
+    }
+    return "${distroId}_${abi}_rootfs.tar.xz"
   }
 
   private fun resolveUbuntuBase2404(
     client: OkHttpClient,
     abi: String,
+    distroId: String = DistroOption.UBUNTU.id,
   ): ResolvedDistroArchive {
     val ubuntuArch =
       when (abi) {
@@ -62,6 +316,7 @@ object DistroCatalog {
     val fileName = match.groupValues[2]
     return ResolvedDistroArchive(
       distro = DistroOption.UBUNTU,
+      distroId = distroId,
       abi = abi,
       url = "$baseUrl$fileName",
       fileName = fileName,
@@ -76,6 +331,7 @@ object DistroCatalog {
     return resolveLxcRootfs(
       client = client,
       distro = DistroOption.DEBIAN,
+      distroId = DistroOption.DEBIAN.id,
       distroPath = "debian/bookworm",
       abi = abi,
       filePrefix = "debian-bookworm",
@@ -85,6 +341,7 @@ object DistroCatalog {
   private fun resolveAlpine320(
     client: OkHttpClient,
     abi: String,
+    distroId: String = DistroOption.ALPINE.id,
   ): ResolvedDistroArchive {
     val alpineArch =
       when (abi) {
@@ -104,6 +361,7 @@ object DistroCatalog {
       Regex("""file:\s*${Regex.escape(fileName)}[\s\S]*?sha256:\s*([0-9a-fA-F]{64})""").find(yaml)
     return ResolvedDistroArchive(
       distro = DistroOption.ALPINE,
+      distroId = distroId,
       abi = abi,
       url = "$baseUrl$fileName",
       fileName = fileName,
@@ -118,6 +376,7 @@ object DistroCatalog {
     return resolveLxcRootfs(
       client = client,
       distro = DistroOption.KALI,
+      distroId = DistroOption.KALI.id,
       distroPath = "kali/current",
       abi = abi,
       filePrefix = "kali-rolling",
@@ -127,6 +386,7 @@ object DistroCatalog {
   private fun resolveLxcRootfs(
     client: OkHttpClient,
     distro: DistroOption,
+    distroId: String,
     distroPath: String,
     abi: String,
     filePrefix: String,
@@ -153,6 +413,7 @@ object DistroCatalog {
         .getOrNull()
     return ResolvedDistroArchive(
       distro = distro,
+      distroId = distroId,
       abi = abi,
       url = "${buildBaseUrl}rootfs.tar.xz",
       fileName = "$filePrefix-$lxcArch-$safeStamp.tar.xz",
@@ -188,4 +449,131 @@ object DistroCatalog {
       return resp.body?.string() ?: throw IOException("Empty response body from $url")
     }
   }
+
+  private fun defaultCatalogEntries(): List<DistroCatalogEntry> =
+    listOf(
+      DistroCatalogEntry(
+        id = "ubuntu",
+        displayName = "Ubuntu",
+        versionTag = "24.04 LTS",
+        badgeCode = "UB",
+        tagline = "General development & APT tooling",
+        packageManager = "apt",
+        defaultShell = "/bin/bash",
+        baseDownloadMb = 310,
+        baseDiskMb = 1150,
+        resolverType = "ubuntu_base",
+        resolverParam = "24.04",
+      ),
+      DistroCatalogEntry(
+        id = "debian",
+        displayName = "Debian",
+        versionTag = "12 Bookworm",
+        badgeCode = "DB",
+        tagline = "Stable upstream APT packages",
+        packageManager = "apt",
+        defaultShell = "/bin/bash",
+        baseDownloadMb = 240,
+        baseDiskMb = 890,
+        resolverType = "lxc",
+        resolverParam = "debian/bookworm",
+      ),
+      DistroCatalogEntry(
+        id = "kali",
+        displayName = "Kali Linux",
+        versionTag = "Rolling",
+        badgeCode = "KL",
+        tagline = "Security & auditing toolkit",
+        packageManager = "apt",
+        defaultShell = "/bin/bash",
+        baseDownloadMb = 480,
+        baseDiskMb = 1850,
+        resolverType = "lxc",
+        resolverParam = "kali/current",
+      ),
+      DistroCatalogEntry(
+        id = "arch",
+        displayName = "Arch Linux ARM",
+        versionTag = "Rolling",
+        badgeCode = "AR",
+        tagline = "Rolling release with pacman",
+        packageManager = "pacman",
+        defaultShell = "/bin/bash",
+        baseDownloadMb = 360,
+        baseDiskMb = 1350,
+        resolverType = "arch",
+        resolverParam = "archlinux/current",
+        archives =
+          mapOf(
+            "arm64-v8a" to
+              DistroArchArchive(
+                abi = "arm64-v8a",
+                url = "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+                fileName = "ArchLinuxARM-aarch64-latest.tar.gz",
+                sizeMb = 390,
+              ),
+            "armeabi-v7a" to
+              DistroArchArchive(
+                abi = "armeabi-v7a",
+                url = "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-armv7-latest.tar.gz",
+                fileName = "ArchLinuxARM-armv7-latest.tar.gz",
+                sizeMb = 340,
+              ),
+          ),
+      ),
+      DistroCatalogEntry(
+        id = "alpine",
+        displayName = "Alpine Linux",
+        versionTag = "3.20",
+        badgeCode = "AL",
+        tagline = "Minimal musl rootfs with apk",
+        packageManager = "apk",
+        defaultShell = "/bin/sh",
+        baseDownloadMb = 42,
+        baseDiskMb = 180,
+        resolverType = "alpine",
+        resolverParam = "v3.20",
+      ),
+      DistroCatalogEntry(
+        id = "fedora",
+        displayName = "Fedora",
+        versionTag = "41",
+        badgeCode = "FD",
+        tagline = "Modern RPM & DNF workstation",
+        packageManager = "dnf",
+        defaultShell = "/bin/bash",
+        baseDownloadMb = 320,
+        baseDiskMb = 1280,
+        resolverType = "lxc",
+        resolverParam = "fedora/41",
+        supportedArchs = listOf("arm64-v8a", "x86_64"),
+      ),
+      DistroCatalogEntry(
+        id = "opensuse",
+        displayName = "openSUSE",
+        versionTag = "Tumbleweed",
+        badgeCode = "OS",
+        tagline = "Rolling RPM & Zypper toolchain",
+        packageManager = "zypper",
+        defaultShell = "/bin/bash",
+        baseDownloadMb = 290,
+        baseDiskMb = 1180,
+        resolverType = "lxc",
+        resolverParam = "opensuse/tumbleweed",
+        supportedArchs = listOf("arm64-v8a", "x86_64"),
+      ),
+      DistroCatalogEntry(
+        id = "void",
+        displayName = "Void Linux",
+        versionTag = "Rolling",
+        badgeCode = "VD",
+        tagline = "Independent XBPS rolling distribution",
+        packageManager = "xbps",
+        defaultShell = "/bin/sh",
+        baseDownloadMb = 135,
+        baseDiskMb = 520,
+        resolverType = "lxc",
+        resolverParam = "voidlinux/current",
+      ),
+    )
 }

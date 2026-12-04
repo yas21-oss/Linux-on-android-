@@ -328,7 +328,10 @@ internal fun AuthenticatedLinuxBoxContent(
               }
             ),
         ) { backStackEntry ->
-          val envId = backStackEntry.arguments?.getString(LinuxBoxRoutes.AI_ARG_ENV_ID)
+          val envId =
+            LinuxBoxRoutes.sanitizeOptionalEnvId(
+              backStackEntry.arguments?.getString(LinuxBoxRoutes.AI_ARG_ENV_ID)
+            )
           AiAssistantScreen(
             environmentId = envId,
             onNavigateBack = { navController.popBackStack() },

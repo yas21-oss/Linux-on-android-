@@ -3,29 +3,40 @@ package com.example.runtime
 import android.content.Context
 import android.net.Uri
 import android.system.Os
+import com.example.data.EnvironmentInstallStore
 import com.example.data.EnvironmentRepository
+import com.example.data.PersistedInstallRecord
 import com.example.logging.AppLogger
+import com.example.model.EnvironmentInstallStatus
 import com.example.model.EnvironmentSettings
+import com.example.model.RootfsSourceType
 import java.io.BufferedInputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -67,18 +78,34 @@ data class RootfsInstallState(
         stage == RootfsInstallStage.VERIFYING ||
         stage == RootfsInstallStage.EXTRACTING ||
         stage == RootfsInstallStage.CONFIGURING
+
+  fun toInstallStatus(): EnvironmentInstallStatus =
+    when (stage) {
+      RootfsInstallStage.RESOLVING,
+      RootfsInstallStage.DOWNLOADING -> EnvironmentInstallStatus.DOWNLOADING
+      RootfsInstallStage.VERIFYING -> EnvironmentInstallStatus.VERIFYING
+      RootfsInstallStage.EXTRACTING -> EnvironmentInstallStatus.EXTRACTING
+      RootfsInstallStage.CONFIGURING -> EnvironmentInstallStatus.CONFIGURING
+      RootfsInstallStage.COMPLETED -> EnvironmentInstallStatus.READY
+      RootfsInstallStage.FAILED -> EnvironmentInstallStatus.FAILED
+    }
 }
 
 class RootfsInstaller private constructor(context: Context) {
   private val appContext = context.applicationContext
   private val cacheRoot = File(appContext.cacheDir, "rootfs_cache").apply { mkdirs() }
+  private val installStore = EnvironmentInstallStore.getInstance(appContext)
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   private val okHttpClient =
     OkHttpClient.Builder()
-      .connectTimeout(25, TimeUnit.SECONDS)
-      .readTimeout(60, TimeUnit.SECONDS)
+      .connectTimeout(30, TimeUnit.SECONDS)
+      .readTimeout(90, TimeUnit.SECONDS)
+      .writeTimeout(60, TimeUnit.SECONDS)
+      .pingInterval(20, TimeUnit.SECONDS)
+      .retryOnConnectionFailure(true)
       .followRedirects(true)
+      .followSslRedirects(true)
       .build()
 
   private val activeJobs = ConcurrentHashMap<String, Job>()
@@ -87,197 +114,541 @@ class RootfsInstaller private constructor(context: Context) {
   private val _installStates = MutableStateFlow<Map<String, RootfsInstallState>>(emptyMap())
   val installStates: StateFlow<Map<String, RootfsInstallState>> = _installStates.asStateFlow()
 
-  fun startHttpsInstall(environmentId: String) {
+  init {
+    scope.launch {
+      restorePersistedStates()
+    }
+  }
+
+  private suspend fun restorePersistedStates() {
+    val records = runCatching { installStore.getInterruptedRecords() }.getOrDefault(emptyList())
+    val repo = EnvironmentRepository.get()
+    records.forEach { record ->
+      val env = repo.get(record.environmentId)
+      if (env != null && !env.installed) {
+        updateState(
+          RootfsInstallState(
+            environmentId = record.environmentId,
+            stage = statusToStage(record.status),
+            bytesProcessed = record.bytesDownloaded,
+            totalBytes = record.totalBytes,
+            detail = "Resuming interrupted installation...",
+          )
+        )
+      }
+    }
+  }
+
+  fun isEnvironmentReady(environmentId: String): Boolean {
+    val safeId = runCatching { Sanitizer.sanitizeEnvironmentId(environmentId) }.getOrNull() ?: return false
+    val active = _installStates.value[safeId]
+    if (active != null && (active.isActive || active.stage == RootfsInstallStage.FAILED)) {
+      return false
+    }
+    val env = EnvironmentRepository.get().get(safeId) ?: return false
+    return env.isReady
+  }
+
+  fun startHttpsInstall(
+    environmentId: String,
+    customUrlOverride: String? = null,
+    customSha256Override: String? = null,
+  ) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
     val repo = EnvironmentRepository.get()
     val env = repo.get(safeId) ?: return
-    val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
+    val urlToUse = customUrlOverride?.trim().takeIf { !it.isNullOrBlank() } ?: env.customRootfsUrl
+    val shaToUse = customSha256Override?.trim().takeIf { !it.isNullOrBlank() } ?: env.customSha256
+    val sourceType =
+      if (urlToUse.isNotBlank()) RootfsSourceType.CUSTOM_URL else RootfsSourceType.OFFICIAL_CATALOG
 
-    cancelInstall(safeId)
-    val job =
-      scope.launch {
-        try {
-          updateState(
-            RootfsInstallState(
-              environmentId = safeId,
-              stage = RootfsInstallStage.RESOLVING,
-              detail = "Querying ${env.distro.displayName} official mirror...",
-            )
-          )
-          val resolved = DistroCatalog.resolveOfficialArchive(okHttpClient, env.distro)
-          ensureActive()
-
-          val cachedFile = File(cacheRoot, resolved.fileName)
-          if (!cachedFile.exists() || cachedFile.length() == 0L) {
-            downloadWithProgress(safeId, resolved.url, cachedFile)
-          } else {
-            AppLogger.info("RootfsInstaller", "Using cached archive ${resolved.fileName} for $safeId")
-          }
-          ensureActive()
-
-          if (!resolved.expectedSha256.isNullOrBlank()) {
-            updateState(
-              RootfsInstallState(
-                environmentId = safeId,
-                stage = RootfsInstallStage.VERIFYING,
-                detail = "Verifying SHA-256 checksum",
-              )
-            )
-            val actualSha = computeSha256(cachedFile)
-            if (!actualSha.equals(resolved.expectedSha256, ignoreCase = true)) {
-              cachedFile.delete()
-              throw SecurityException(
-                "Checksum mismatch for ${resolved.fileName}: expected ${resolved.expectedSha256.take(12)}..., got ${actualSha.take(12)}..."
-              )
-            }
-          }
-          ensureActive()
-
-          val rootfsDir = repo.rootfsDir(safeId)
-          prepareCleanRootfsDir(rootfsDir)
-          extractArchiveFile(
-            environmentId = safeId,
-            archiveFile = cachedFile,
-            rootfsDir = rootfsDir,
-            onProgress = { done, total ->
-              updateState(
-                RootfsInstallState(
-                  environmentId = safeId,
-                  stage = RootfsInstallStage.EXTRACTING,
-                  bytesProcessed = done,
-                  totalBytes = total,
-                  detail = "Extracting ${resolved.fileName}",
-                )
-              )
-            },
-          )
-          ensureActive()
-
-          finalizeContainerRootfs(
-            environmentId = safeId,
-            rootfsDir = rootfsDir,
-            username = env.username,
-            hostname = env.hostname,
-            settings = settings,
-          )
-          repo.markInstalled(safeId, true)
-          AppLogger.info("RootfsInstaller", "Installed ${env.distro.id} rootfs for $safeId")
-          clearState(safeId)
-        } catch (ce: CancellationException) {
-          AppLogger.info("RootfsInstaller", "Install cancelled for $safeId")
-          cleanupPartialRootfs(repo.rootfsDir(safeId))
-          clearState(safeId)
-          throw ce
-        } catch (t: Throwable) {
-          AppLogger.error("RootfsInstaller", "Install failed for $safeId: ${t.message}", t)
-          cleanupPartialRootfs(repo.rootfsDir(safeId))
-          repo.markInstalled(safeId, false)
-          updateState(
-            RootfsInstallState(
-              environmentId = safeId,
-              stage = RootfsInstallStage.FAILED,
-              errorMessage = t.message ?: "Rootfs installation failed",
-            )
-          )
-        } finally {
-          activeJobs.remove(safeId)
-          activeCalls.remove(safeId)
-        }
-      }
-    activeJobs[safeId] = job
+    AppLogger.info(
+      "RootfsInstaller",
+      "Enqueuing HTTPS rootfs install for $safeId (distro=${env.distroId}, arch=${env.targetArch}, source=$sourceType)",
+    )
+    scope.launch {
+      installStore.saveRecord(
+        PersistedInstallRecord(
+          environmentId = safeId,
+          status = EnvironmentInstallStatus.DOWNLOADING,
+          sourceType = sourceType,
+          pendingUrl = urlToUse,
+          pendingSha256 = shaToUse,
+          targetArch = env.targetArch,
+        )
+      )
+      repo.updateInstallStatus(safeId, EnvironmentInstallStatus.DOWNLOADING)
+    }
+    RootfsInstallService.startHttpsInstall(
+      context = appContext,
+      environmentId = safeId,
+      customUrl = urlToUse.takeIf { it.isNotBlank() },
+      customSha256 = shaToUse.takeIf { it.isNotBlank() },
+    )
   }
 
   fun startLocalTarballInstall(environmentId: String, sourceUri: Uri) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
     val repo = EnvironmentRepository.get()
     val env = repo.get(safeId) ?: return
-    val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
+    AppLogger.info("RootfsInstaller", "Enqueuing local tarball import for $safeId ($sourceUri)")
+    scope.launch {
+      installStore.saveRecord(
+        PersistedInstallRecord(
+          environmentId = safeId,
+          status = EnvironmentInstallStatus.EXTRACTING,
+          sourceType = RootfsSourceType.LOCAL_TARBALL,
+          pendingLocalUri = sourceUri.toString(),
+          targetArch = env.targetArch,
+        )
+      )
+      repo.updateInstallStatus(safeId, EnvironmentInstallStatus.EXTRACTING)
+    }
+    RootfsInstallService.startTarballInstall(appContext, safeId, sourceUri)
+  }
 
-    cancelInstall(safeId)
-    val job =
-      scope.launch {
-        val stagedArchive = File(cacheRoot, "import-$safeId.tar.tmp")
-        try {
-          updateState(
-            RootfsInstallState(
-              environmentId = safeId,
-              stage = RootfsInstallStage.EXTRACTING,
-              detail = "Reading local rootfs tarball...",
-            )
-          )
-          appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
-            FileOutputStream(stagedArchive).use { output ->
-              val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-              var copied = 0L
-              while (true) {
-                ensureActive()
-                val read = input.read(buffer)
-                if (read <= 0) break
-                output.write(buffer, 0, read)
-                copied += read
-              }
+  fun resumePendingInstallsIfAny() {
+    scope.launch {
+      val interrupted = installStore.getInterruptedRecords()
+      val repo = EnvironmentRepository.get()
+      interrupted.forEach { record ->
+        val env = repo.get(record.environmentId)
+        if (env == null) {
+          installStore.removeRecord(record.environmentId)
+          return@forEach
+        }
+        if (env.isReady) {
+          installStore.removeRecord(record.environmentId)
+          return@forEach
+        }
+        if (activeJobs.containsKey(record.environmentId)) {
+          return@forEach
+        }
+        AppLogger.info(
+          "RootfsInstaller",
+          "Auto-resuming interrupted install for ${record.environmentId} (stage=${record.status}, bytes=${record.bytesDownloaded})",
+        )
+        when (record.sourceType) {
+          RootfsSourceType.LOCAL_TARBALL -> {
+            val uri = runCatching { Uri.parse(record.pendingLocalUri) }.getOrNull()
+            if (uri != null) {
+              RootfsInstallService.startTarballInstall(appContext, record.environmentId, uri)
             }
-          } ?: throw IOException("Unable to open selected tarball URI")
-
-          val rootfsDir = repo.rootfsDir(safeId)
-          prepareCleanRootfsDir(rootfsDir)
-          extractArchiveFile(
-            environmentId = safeId,
-            archiveFile = stagedArchive,
-            rootfsDir = rootfsDir,
-            onProgress = { done, total ->
-              updateState(
-                RootfsInstallState(
-                  environmentId = safeId,
-                  stage = RootfsInstallStage.EXTRACTING,
-                  bytesProcessed = done,
-                  totalBytes = total,
-                  detail = "Extracting imported tarball",
-                )
-              )
-            },
-          )
-          ensureActive()
-
-          finalizeContainerRootfs(
-            environmentId = safeId,
-            rootfsDir = rootfsDir,
-            username = env.username,
-            hostname = env.hostname,
-            settings = settings,
-          )
-          repo.markInstalled(safeId, true)
-          AppLogger.info("RootfsInstaller", "Imported local tarball for $safeId")
-          clearState(safeId)
-        } catch (ce: CancellationException) {
-          AppLogger.info("RootfsInstaller", "Local import cancelled for $safeId")
-          cleanupPartialRootfs(repo.rootfsDir(safeId))
-          clearState(safeId)
-          throw ce
-        } catch (t: Throwable) {
-          AppLogger.error("RootfsInstaller", "Local tarball import failed for $safeId: ${t.message}", t)
-          cleanupPartialRootfs(repo.rootfsDir(safeId))
-          repo.markInstalled(safeId, false)
-          updateState(
-            RootfsInstallState(
-              environmentId = safeId,
-              stage = RootfsInstallStage.FAILED,
-              errorMessage = t.message ?: "Tarball import failed",
+          }
+          RootfsSourceType.CUSTOM_URL,
+          RootfsSourceType.OFFICIAL_CATALOG -> {
+            RootfsInstallService.startHttpsInstall(
+              context = appContext,
+              environmentId = record.environmentId,
+              customUrl = record.pendingUrl.takeIf { it.isNotBlank() },
+              customSha256 = record.pendingSha256.takeIf { it.isNotBlank() },
             )
-          )
-        } finally {
-          stagedArchive.delete()
-          activeJobs.remove(safeId)
+          }
         }
       }
-    activeJobs[safeId] = job
+    }
   }
+
+  suspend fun executeHttpsInstall(
+    environmentId: String,
+    customUrlOverride: String? = null,
+    customSha256Override: String? = null,
+    onProgressNotification: (RootfsInstallState) -> Unit = {},
+  ) =
+    withContext(Dispatchers.IO) {
+      val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+      val repo = EnvironmentRepository.get()
+      val env = repo.get(safeId) ?: return@withContext
+      val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
+      val currentJob = coroutineContext[Job]
+      if (currentJob != null) {
+        activeJobs[safeId] = currentJob
+      }
+
+      val persisted = installStore.getRecord(safeId)
+      val effectiveUrl =
+        customUrlOverride?.trim().takeIf { !it.isNullOrBlank() }
+          ?: env.customRootfsUrl.takeIf { it.isNotBlank() }
+          ?: persisted?.pendingUrl?.takeIf { it.isNotBlank() }
+      val effectiveSha =
+        customSha256Override?.trim().takeIf { !it.isNullOrBlank() }
+          ?: env.customSha256.takeIf { it.isNotBlank() }
+          ?: persisted?.pendingSha256?.takeIf { it.isNotBlank() }
+
+      val emit: suspend (RootfsInstallState) -> Unit = { st ->
+        updateState(st)
+        onProgressNotification(st)
+      }
+
+      try {
+        AppLogger.info(
+          "RootfsInstaller",
+          "Starting install for $safeId (name=${env.name}, distro=${env.distroId}, arch=${env.targetArch})",
+        )
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.DOWNLOADING)
+        emit(
+          RootfsInstallState(
+            environmentId = safeId,
+            stage = RootfsInstallStage.RESOLVING,
+            detail =
+              if (effectiveUrl != null) "Preparing custom URL archive..."
+              else "Resolving ${env.distroDisplayName} (${env.targetArch}) mirror...",
+          )
+        )
+
+        val resolved =
+          DistroCatalog.resolveArchive(
+            client = okHttpClient,
+            distroId = env.distroId,
+            abi = env.targetArch,
+            customUrl = effectiveUrl,
+            customSha256 = effectiveSha,
+            context = appContext,
+          )
+        ensureActive()
+
+        AppLogger.info(
+          "RootfsInstaller",
+          "Resolved archive for $safeId: file=${resolved.fileName}, url=${resolved.url}, sha256=${resolved.expectedSha256?.take(12) ?: "none"}",
+        )
+
+        val cachedFile = File(cacheRoot, resolved.fileName)
+        val sourceType =
+          if (effectiveUrl != null) RootfsSourceType.CUSTOM_URL else RootfsSourceType.OFFICIAL_CATALOG
+
+        installStore.saveRecord(
+          PersistedInstallRecord(
+            environmentId = safeId,
+            status = EnvironmentInstallStatus.DOWNLOADING,
+            sourceType = sourceType,
+            pendingUrl = resolved.url,
+            pendingFileName = resolved.fileName,
+            pendingSha256 = resolved.expectedSha256.orEmpty(),
+            targetArch = env.targetArch,
+            bytesDownloaded = File(cachedFile.parentFile, "${cachedFile.name}.part").length(),
+          )
+        )
+
+        if (!cachedFile.exists() || cachedFile.length() == 0L) {
+          var lastStoreCheckpointMs = 0L
+          downloadFileResumable(
+            client = okHttpClient,
+            environmentId = safeId,
+            url = resolved.url,
+            targetFile = cachedFile,
+            registerCall = { call -> activeCalls[safeId] = call },
+            clearCall = { activeCalls.remove(safeId) },
+            onProgress = { downloaded, total, attempt, maxAttempts, detailNote ->
+              val st =
+                RootfsInstallState(
+                  environmentId = safeId,
+                  stage = RootfsInstallStage.DOWNLOADING,
+                  bytesProcessed = downloaded,
+                  totalBytes = total,
+                  detail =
+                    detailNote.ifBlank {
+                      if (attempt > 1) "Downloading (attempt $attempt/$maxAttempts)"
+                      else "Downloading ${resolved.fileName}"
+                    },
+                )
+              updateState(st)
+              onProgressNotification(st)
+              val now = System.currentTimeMillis()
+              if (now - lastStoreCheckpointMs >= 2000L) {
+                lastStoreCheckpointMs = now
+                scope.launch {
+                  installStore.saveRecord(
+                    PersistedInstallRecord(
+                      environmentId = safeId,
+                      status = EnvironmentInstallStatus.DOWNLOADING,
+                      sourceType = sourceType,
+                      pendingUrl = resolved.url,
+                      pendingFileName = resolved.fileName,
+                      pendingSha256 = resolved.expectedSha256.orEmpty(),
+                      targetArch = env.targetArch,
+                      bytesDownloaded = downloaded,
+                      totalBytes = total,
+                      retryCount = attempt - 1,
+                    )
+                  )
+                }
+              }
+            },
+          )
+        } else {
+          AppLogger.info("RootfsInstaller", "Using verified cached archive ${resolved.fileName} for $safeId")
+        }
+        ensureActive()
+
+        if (!resolved.expectedSha256.isNullOrBlank()) {
+          repo.updateInstallStatus(safeId, EnvironmentInstallStatus.VERIFYING)
+          installStore.saveRecord(
+            PersistedInstallRecord(
+              environmentId = safeId,
+              status = EnvironmentInstallStatus.VERIFYING,
+              sourceType = sourceType,
+              pendingUrl = resolved.url,
+              pendingFileName = resolved.fileName,
+              pendingSha256 = resolved.expectedSha256,
+              targetArch = env.targetArch,
+              bytesDownloaded = cachedFile.length(),
+              totalBytes = cachedFile.length(),
+            )
+          )
+          emit(
+            RootfsInstallState(
+              environmentId = safeId,
+              stage = RootfsInstallStage.VERIFYING,
+              bytesProcessed = cachedFile.length(),
+              totalBytes = cachedFile.length(),
+              detail = "Verifying SHA-256 checksum",
+            )
+          )
+          val actualSha = computeSha256(cachedFile)
+          if (!actualSha.equals(resolved.expectedSha256, ignoreCase = true)) {
+            cachedFile.delete()
+            File(cachedFile.parentFile, "${cachedFile.name}.part").delete()
+            throw SecurityException(
+              "Checksum mismatch for ${resolved.fileName}: expected ${resolved.expectedSha256.take(12)}..., got ${actualSha.take(12)}..."
+            )
+          }
+          AppLogger.info("RootfsInstaller", "SHA-256 verified for $safeId (${resolved.fileName})")
+        }
+        ensureActive()
+
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.EXTRACTING)
+        installStore.saveRecord(
+          PersistedInstallRecord(
+            environmentId = safeId,
+            status = EnvironmentInstallStatus.EXTRACTING,
+            sourceType = sourceType,
+            pendingUrl = resolved.url,
+            pendingFileName = resolved.fileName,
+            pendingSha256 = resolved.expectedSha256.orEmpty(),
+            targetArch = env.targetArch,
+            bytesDownloaded = cachedFile.length(),
+            totalBytes = cachedFile.length(),
+          )
+        )
+
+        val rootfsDir = repo.rootfsDir(safeId)
+        prepareCleanRootfsDir(rootfsDir)
+        AppLogger.info("RootfsInstaller", "Extracting ${resolved.fileName} into ${rootfsDir.absolutePath}")
+        extractArchiveFile(
+          environmentId = safeId,
+          archiveFile = cachedFile,
+          rootfsDir = rootfsDir,
+          onProgress = { done, total ->
+            val st =
+              RootfsInstallState(
+                environmentId = safeId,
+                stage = RootfsInstallStage.EXTRACTING,
+                bytesProcessed = done,
+                totalBytes = total,
+                detail = "Extracting ${resolved.fileName}",
+              )
+            updateState(st)
+            onProgressNotification(st)
+          },
+        )
+        ensureActive()
+
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.CONFIGURING)
+        emit(
+          RootfsInstallState(
+            environmentId = safeId,
+            stage = RootfsInstallStage.CONFIGURING,
+            detail = "Configuring DNS, hostname, and home directories",
+          )
+        )
+        finalizeContainerRootfs(
+          environmentId = safeId,
+          rootfsDir = rootfsDir,
+          username = env.username,
+          hostname = env.hostname,
+          settings = settings,
+        )
+
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.READY)
+        installStore.removeRecord(safeId)
+        AppLogger.info("RootfsInstaller", "Installation SUCCESS for $safeId (${env.distroId}/${env.targetArch})")
+        clearState(safeId)
+      } catch (ce: CancellationException) {
+        AppLogger.info("RootfsInstaller", "Install cancelled/paused for $safeId: ${ce.message ?: "cancelled"}")
+        throw ce
+      } catch (t: Throwable) {
+        AppLogger.error("RootfsInstaller", "Install FAILED for $safeId: ${t.message}", t)
+        cleanupPartialRootfs(repo.rootfsDir(safeId))
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.FAILED)
+        installStore.saveRecord(
+          PersistedInstallRecord(
+            environmentId = safeId,
+            status = EnvironmentInstallStatus.FAILED,
+            sourceType =
+              if (effectiveUrl != null) RootfsSourceType.CUSTOM_URL else RootfsSourceType.OFFICIAL_CATALOG,
+            pendingUrl = effectiveUrl.orEmpty(),
+            pendingSha256 = effectiveSha.orEmpty(),
+            targetArch = env.targetArch,
+            errorMessage = t.message ?: "Rootfs installation failed",
+          )
+        )
+        updateState(
+          RootfsInstallState(
+            environmentId = safeId,
+            stage = RootfsInstallStage.FAILED,
+            errorMessage = t.message ?: "Rootfs installation failed",
+          )
+        )
+      } finally {
+        activeCalls.remove(safeId)
+        activeJobs.remove(safeId)
+      }
+    }
+
+  suspend fun executeLocalTarballInstall(
+    environmentId: String,
+    sourceUri: Uri,
+    onProgressNotification: (RootfsInstallState) -> Unit = {},
+  ) =
+    withContext(Dispatchers.IO) {
+      val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+      val repo = EnvironmentRepository.get()
+      val env = repo.get(safeId) ?: return@withContext
+      val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
+      val currentJob = coroutineContext[Job]
+      if (currentJob != null) {
+        activeJobs[safeId] = currentJob
+      }
+      val stagedArchive = File(cacheRoot, "import-$safeId.tar.tmp")
+      try {
+        AppLogger.info("RootfsInstaller", "Starting local tarball import for $safeId ($sourceUri)")
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.EXTRACTING)
+        val initial =
+          RootfsInstallState(
+            environmentId = safeId,
+            stage = RootfsInstallStage.EXTRACTING,
+            detail = "Reading local rootfs tarball...",
+          )
+        updateState(initial)
+        onProgressNotification(initial)
+
+        appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
+          FileOutputStream(stagedArchive).use { output ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+              ensureActive()
+              val read = input.read(buffer)
+              if (read <= 0) break
+              output.write(buffer, 0, read)
+            }
+          }
+        } ?: throw IOException("Unable to open selected tarball URI")
+
+        val rootfsDir = repo.rootfsDir(safeId)
+        prepareCleanRootfsDir(rootfsDir)
+        extractArchiveFile(
+          environmentId = safeId,
+          archiveFile = stagedArchive,
+          rootfsDir = rootfsDir,
+          onProgress = { done, total ->
+            val st =
+              RootfsInstallState(
+                environmentId = safeId,
+                stage = RootfsInstallStage.EXTRACTING,
+                bytesProcessed = done,
+                totalBytes = total,
+                detail = "Extracting imported tarball",
+              )
+            updateState(st)
+            onProgressNotification(st)
+          },
+        )
+        ensureActive()
+
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.CONFIGURING)
+        val cfgState =
+          RootfsInstallState(
+            environmentId = safeId,
+            stage = RootfsInstallStage.CONFIGURING,
+            detail = "Configuring DNS, hostname, and home directories",
+          )
+        updateState(cfgState)
+        onProgressNotification(cfgState)
+
+        finalizeContainerRootfs(
+          environmentId = safeId,
+          rootfsDir = rootfsDir,
+          username = env.username,
+          hostname = env.hostname,
+          settings = settings,
+        )
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.READY)
+        installStore.removeRecord(safeId)
+        AppLogger.info("RootfsInstaller", "Imported local tarball SUCCESS for $safeId")
+        clearState(safeId)
+      } catch (ce: CancellationException) {
+        AppLogger.info("RootfsInstaller", "Local import cancelled for $safeId")
+        cleanupPartialRootfs(repo.rootfsDir(safeId))
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.NOT_INSTALLED)
+        installStore.removeRecord(safeId)
+        clearState(safeId)
+        throw ce
+      } catch (t: Throwable) {
+        AppLogger.error("RootfsInstaller", "Local tarball import FAILED for $safeId: ${t.message}", t)
+        cleanupPartialRootfs(repo.rootfsDir(safeId))
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.FAILED)
+        installStore.saveRecord(
+          PersistedInstallRecord(
+            environmentId = safeId,
+            status = EnvironmentInstallStatus.FAILED,
+            sourceType = RootfsSourceType.LOCAL_TARBALL,
+            pendingLocalUri = sourceUri.toString(),
+            targetArch = env.targetArch,
+            errorMessage = t.message ?: "Tarball import failed",
+          )
+        )
+        updateState(
+          RootfsInstallState(
+            environmentId = safeId,
+            stage = RootfsInstallStage.FAILED,
+            errorMessage = t.message ?: "Tarball import failed",
+          )
+        )
+      } finally {
+        stagedArchive.delete()
+        activeJobs.remove(safeId)
+      }
+    }
 
   fun cancelInstall(environmentId: String) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+    AppLogger.info("RootfsInstaller", "User cancelled install for $safeId")
     activeCalls.remove(safeId)?.cancel()
     activeJobs.remove(safeId)?.cancel()
     clearState(safeId)
+    scope.launch {
+      val record = installStore.getRecord(safeId)
+      if (record?.pendingFileName?.isNotBlank() == true) {
+        File(cacheRoot, "${record.pendingFileName}.part").delete()
+      }
+      installStore.removeRecord(safeId)
+      val repo = EnvironmentRepository.get()
+      val env = repo.get(safeId)
+      if (env != null && !env.isReady) {
+        cleanupPartialRootfs(repo.rootfsDir(safeId))
+        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.NOT_INSTALLED)
+      }
+    }
+    RootfsInstallService.cancelInstall(appContext, safeId)
+  }
+
+  /** Pauses active network calls on FGS timeout without wiping `.part` files or install records. */
+  fun pauseActiveDownloadsForTimeout() {
+    activeCalls.values.forEach { it.cancel() }
+    activeCalls.clear()
+    activeJobs.values.forEach { it.cancel() }
+    activeJobs.clear()
+    AppLogger.warn("RootfsInstaller", "Paused active installs cleanly on FGS timeout; .part files preserved for resume")
   }
 
   fun clearDownloadCache(): Long {
@@ -292,59 +663,6 @@ class RootfsInstaller private constructor(context: Context) {
     return freed
   }
 
-  private fun downloadWithProgress(environmentId: String, url: String, targetFile: File) {
-    val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
-    val request = Request.Builder().url(url).header("User-Agent", "YAS-Android/1.0").build()
-    val call = okHttpClient.newCall(request)
-    activeCalls[environmentId] = call
-    try {
-      call.execute().use { response ->
-        if (!response.isSuccessful) {
-          throw IOException("HTTP ${response.code} downloading rootfs from $url")
-        }
-        val body = response.body ?: throw IOException("Empty download response")
-        val total = body.contentLength()
-        var downloaded = 0L
-        var lastUiUpdateMs = 0L
-        body.byteStream().use { input ->
-          FileOutputStream(tempFile).use { output ->
-            val buffer = ByteArray(16 * 1024)
-            while (true) {
-              if (Thread.currentThread().isInterrupted) throw CancellationException("Interrupted")
-              val read = input.read(buffer)
-              if (read <= 0) break
-              output.write(buffer, 0, read)
-              downloaded += read
-              val now = System.currentTimeMillis()
-              if (now - lastUiUpdateMs >= 150L) {
-                lastUiUpdateMs = now
-                updateState(
-                  RootfsInstallState(
-                    environmentId = environmentId,
-                    stage = RootfsInstallStage.DOWNLOADING,
-                    bytesProcessed = downloaded,
-                    totalBytes = total,
-                    detail = "Downloading rootfs archive",
-                  )
-                )
-              }
-            }
-          }
-        }
-        if (targetFile.exists()) targetFile.delete()
-        if (!tempFile.renameTo(targetFile)) {
-          tempFile.copyTo(targetFile, overwrite = true)
-          tempFile.delete()
-        }
-      }
-    } catch (t: Throwable) {
-      tempFile.delete()
-      throw t
-    } finally {
-      activeCalls.remove(environmentId)
-    }
-  }
-
   private fun finalizeContainerRootfs(
     environmentId: String,
     rootfsDir: File,
@@ -352,15 +670,8 @@ class RootfsInstaller private constructor(context: Context) {
     hostname: String,
     settings: EnvironmentSettings,
   ) {
-    updateState(
-      RootfsInstallState(
-        environmentId = environmentId,
-        stage = RootfsInstallStage.CONFIGURING,
-        detail = "Writing DNS, hostname, and home directories",
-      )
-    )
     val hasShell =
-      listOf("/bin/sh", "/bin/bash", "/usr/bin/sh", "/bin/busybox").any { path ->
+      listOf("/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash", "/bin/busybox").any { path ->
         File(rootfsDir, path.trimStart('/')).exists()
       }
     if (!hasShell) {
@@ -391,6 +702,7 @@ class RootfsInstaller private constructor(context: Context) {
     Sanitizer.resolveSafeChild(rootfsDir, "sys").mkdirs()
     Sanitizer.resolveSafeChild(rootfsDir, "home/$safeUser").mkdirs()
     etcDir.mkdirs()
+    AppLogger.info("RootfsInstaller", "Finalized rootfs config for $environmentId (DNS=${dnsList.joinToString(",")})")
   }
 
   private fun prepareCleanRootfsDir(rootfsDir: File) {
@@ -417,6 +729,17 @@ class RootfsInstaller private constructor(context: Context) {
     _installStates.update { current -> current - environmentId }
   }
 
+  private fun statusToStage(status: EnvironmentInstallStatus): RootfsInstallStage =
+    when (status) {
+      EnvironmentInstallStatus.NOT_INSTALLED -> RootfsInstallStage.RESOLVING
+      EnvironmentInstallStatus.DOWNLOADING -> RootfsInstallStage.DOWNLOADING
+      EnvironmentInstallStatus.VERIFYING -> RootfsInstallStage.VERIFYING
+      EnvironmentInstallStatus.EXTRACTING -> RootfsInstallStage.EXTRACTING
+      EnvironmentInstallStatus.CONFIGURING -> RootfsInstallStage.CONFIGURING
+      EnvironmentInstallStatus.FAILED -> RootfsInstallStage.FAILED
+      EnvironmentInstallStatus.READY -> RootfsInstallStage.COMPLETED
+    }
+
   private fun File.isSymbolicLinkOrExists(): Boolean =
     exists() || runCatching { Os.lstat(absolutePath) != null }.getOrDefault(false)
 
@@ -429,6 +752,210 @@ class RootfsInstaller private constructor(context: Context) {
           instance
             ?: RootfsInstaller(context.applicationContext).also { instance = it }
         }
+    }
+
+    /**
+     * Resumable HTTPS downloader with HTTP `Range: bytes=<offset>-` support, `.part` file
+     * preservation across `SocketException`/`IOException`, exponential backoff retry, and
+     * milestone logging.
+     */
+    suspend fun downloadFileResumable(
+      client: OkHttpClient,
+      environmentId: String,
+      url: String,
+      targetFile: File,
+      maxAttempts: Int = 6,
+      initialBackoffMs: Long = 1_500L,
+      maxBackoffMs: Long = 30_000L,
+      registerCall: (Call) -> Unit = {},
+      clearCall: () -> Unit = {},
+      onProgress: (downloadedBytes: Long, totalBytes: Long, attempt: Int, maxAttempts: Int, note: String) -> Unit = { _, _, _, _, _ -> },
+    ) {
+      targetFile.parentFile?.mkdirs()
+      val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+      var lastMilestonePct = -1
+      var attempt = 0
+      var backoffMs = initialBackoffMs
+
+      while (attempt < maxAttempts) {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        attempt++
+        val existingBytes = if (partFile.exists()) partFile.length() else 0L
+        if (existingBytes > 0L) {
+          AppLogger.info(
+            "RootfsInstaller",
+            "Resuming download for $environmentId at byte offset $existingBytes (attempt $attempt/$maxAttempts)",
+          )
+        } else {
+          AppLogger.info(
+            "RootfsInstaller",
+            "Starting fresh download for $environmentId from $url (attempt $attempt/$maxAttempts)",
+          )
+        }
+
+        val reqBuilder =
+          Request.Builder()
+            .url(url)
+            .header("User-Agent", "YAS-Android/1.0")
+            .header("Accept-Encoding", "identity")
+        if (existingBytes > 0L) {
+          reqBuilder.header("Range", "bytes=$existingBytes-")
+        }
+
+        val call = client.newCall(reqBuilder.build())
+        registerCall(call)
+
+        try {
+          var completed = false
+          call.execute().use { response ->
+            val code = response.code
+            if (code == 416) {
+              val contentRange = response.header("Content-Range").orEmpty()
+              val reportedTotal =
+                Regex("""\*/(\d+)""").find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()
+              if (reportedTotal != null && existingBytes == reportedTotal && existingBytes > 0L) {
+                AppLogger.info("RootfsInstaller", "HTTP 416 matches full file size ($reportedTotal B); finalizing")
+                finalizePartFile(partFile, targetFile)
+                completed = true
+                return@use
+              } else {
+                AppLogger.warn("RootfsInstaller", "HTTP 416 offset mismatch (existing=$existingBytes, header=$contentRange); resetting .part")
+                partFile.delete()
+                throw RetryableDownloadException("Range reset required (HTTP 416)")
+              }
+            }
+
+            if (code == 408 || code == 429 || code in 500..599) {
+              throw RetryableDownloadException("Transient HTTP $code from $url")
+            }
+            if (!response.isSuccessful) {
+              throw PermanentDownloadException("HTTP $code downloading rootfs from $url")
+            }
+
+            val body = response.body ?: throw RetryableDownloadException("Empty download response")
+            val isPartial = (code == 206 && existingBytes > 0L)
+            val totalBytes =
+              if (isPartial) {
+                parseTotalFromContentRange(response.header("Content-Range"))
+                  ?: body.contentLength().let { if (it > 0L) existingBytes + it else -1L }
+              } else {
+                body.contentLength()
+              }
+
+            var downloaded = if (isPartial) existingBytes else 0L
+            var lastUiUpdateMs = 0L
+
+            onProgress(
+              downloaded,
+              totalBytes,
+              attempt,
+              maxAttempts,
+              if (isPartial) "Resumed at ${downloaded / (1024 * 1024)} MB" else "Downloading rootfs archive",
+            )
+
+            body.byteStream().use { input ->
+              FileOutputStream(partFile, isPartial).use { output ->
+                val buffer = ByteArray(32 * 1024)
+                while (true) {
+                  if (Thread.currentThread().isInterrupted) throw CancellationException("Interrupted")
+                  val read = input.read(buffer)
+                  if (read <= 0) break
+                  output.write(buffer, 0, read)
+                  downloaded += read
+
+                  if (totalBytes > 0L) {
+                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                    val milestone =
+                      when {
+                        pct >= 100 -> 100
+                        pct >= 75 -> 75
+                        pct >= 50 -> 50
+                        pct >= 25 -> 25
+                        pct >= 10 -> 10
+                        else -> -1
+                      }
+                    if (milestone > lastMilestonePct) {
+                      lastMilestonePct = milestone
+                      AppLogger.info(
+                        "RootfsInstaller",
+                        "Download progress [$environmentId]: $milestone% ($downloaded / $totalBytes bytes)",
+                      )
+                    }
+                  }
+
+                  val now = System.currentTimeMillis()
+                  if (now - lastUiUpdateMs >= 180L) {
+                    lastUiUpdateMs = now
+                    onProgress(downloaded, totalBytes, attempt, maxAttempts, "")
+                  }
+                }
+              }
+            }
+
+            onProgress(downloaded, totalBytes, attempt, maxAttempts, "Download complete")
+            finalizePartFile(partFile, targetFile)
+            completed = true
+          }
+          clearCall()
+          if (completed) {
+            AppLogger.info("RootfsInstaller", "Download finished for $environmentId (${targetFile.length()} bytes)")
+            return
+          }
+        } catch (ce: CancellationException) {
+          clearCall()
+          throw ce
+        } catch (perm: PermanentDownloadException) {
+          clearCall()
+          throw perm
+        } catch (t: Throwable) {
+          clearCall()
+          val retryable =
+            t is RetryableDownloadException ||
+              t is SocketException ||
+              t is SocketTimeoutException ||
+              t is InterruptedIOException ||
+              t is EOFException ||
+              t is IOException
+
+          if (!retryable || attempt >= maxAttempts) {
+            AppLogger.error(
+              "RootfsInstaller",
+              "Download aborted for $environmentId after $attempt attempts (preserved .part=${partFile.length()} B): ${t.message}",
+              t,
+            )
+            throw t
+          }
+
+          val preservedBytes = if (partFile.exists()) partFile.length() else 0L
+          AppLogger.warn(
+            "RootfsInstaller",
+            "Network interruption [${t.javaClass.simpleName}] for $environmentId on attempt $attempt/$maxAttempts: ${t.message}. Preserved $preservedBytes B in .part; retrying in ${backoffMs}ms",
+          )
+          onProgress(
+            preservedBytes,
+            -1L,
+            attempt,
+            maxAttempts,
+            "Connection dropped; resuming in ${backoffMs / 1000}s (attempt $attempt/$maxAttempts)",
+          )
+          delay(backoffMs)
+          backoffMs = min(backoffMs * 2L, maxBackoffMs)
+        }
+      }
+    }
+
+    private fun finalizePartFile(partFile: File, targetFile: File) {
+      if (targetFile.exists()) targetFile.delete()
+      if (!partFile.renameTo(targetFile)) {
+        partFile.copyTo(targetFile, overwrite = true)
+        partFile.delete()
+      }
+    }
+
+    internal fun parseTotalFromContentRange(header: String?): Long? {
+      if (header.isNullOrBlank()) return null
+      val totalStr = header.substringAfter('/', missingDelimiterValue = "").trim()
+      return if (totalStr.isNotEmpty() && totalStr != "*") totalStr.toLongOrNull() else null
     }
 
     /**
@@ -500,7 +1027,6 @@ class RootfsInstaller private constructor(context: Context) {
         }
       }
 
-      // Materialize deferred hard links after all regular files exist.
       deferredLinks.forEach { (dst, srcPath) ->
         val src = File(srcPath)
         if (src.exists()) {
@@ -597,7 +1123,7 @@ class RootfsInstaller private constructor(context: Context) {
       }
     }
 
-    private fun computeSha256(file: File): String {
+    fun computeSha256(file: File): String {
       val digest = MessageDigest.getInstance("SHA-256")
       FileInputStream(file).use { input ->
         val buf = ByteArray(32 * 1024)
@@ -610,4 +1136,7 @@ class RootfsInstaller private constructor(context: Context) {
       return digest.digest().joinToString("") { "%02x".format(it) }
     }
   }
+
+  private class RetryableDownloadException(message: String) : IOException(message)
+  private class PermanentDownloadException(message: String) : IOException(message)
 }

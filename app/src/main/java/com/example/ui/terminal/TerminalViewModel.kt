@@ -7,6 +7,9 @@ import com.example.data.AppSettings
 import com.example.data.EnvironmentRepository
 import com.example.data.SettingsRepository
 import com.example.logging.AppLogger
+import com.example.model.EnvironmentInstallStatus
+import com.example.runtime.RootfsInstallStage
+import com.example.runtime.RootfsInstaller
 import com.example.terminal.PtyConnectionState
 import com.example.terminal.PtyTerminalBridge
 import com.example.ui.theme.TerminalColorScheme
@@ -33,6 +36,8 @@ data class TerminalUiState(
 class TerminalViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
   private val settingsRepository = SettingsRepository.getInstance(appContext)
+  private val installer = RootfsInstaller.getInstance(appContext)
+  private val repo = EnvironmentRepository.get()
   val ptyBridge = PtyTerminalBridge(appContext)
 
   private val _uiState = MutableStateFlow(TerminalUiState())
@@ -62,6 +67,41 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
 
     viewModelScope.launch {
+      installer.installStates.collect { states ->
+        val id = boundId
+        if (id.isBlank()) return@collect
+        val currentConn = _uiState.value.connectionState
+        val installState = states[id]
+        val env = repo.get(id)
+        if (installState != null && installState.isActive) {
+          _uiState.update {
+            it.copy(
+              connectionState =
+                PtyConnectionState.Installing(
+                  environmentName = env?.name ?: it.environmentName,
+                  installState = installState,
+                  installStatus = installState.toInstallStatus(),
+                )
+            )
+          }
+        } else if (installState?.stage == RootfsInstallStage.FAILED) {
+          _uiState.update {
+            it.copy(
+              connectionState =
+                PtyConnectionState.Installing(
+                  environmentName = env?.name ?: it.environmentName,
+                  installState = installState,
+                  installStatus = EnvironmentInstallStatus.FAILED,
+                )
+            )
+          }
+        } else if (currentConn is PtyConnectionState.Installing && env?.isReady == true && installer.isEnvironmentReady(id)) {
+          ptyBridge.connect(id)
+        }
+      }
+    }
+
+    viewModelScope.launch {
       ptyBridge.title.collect { title ->
         _uiState.update { it.copy(terminalTitle = title) }
       }
@@ -82,7 +122,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
   fun bindEnvironment(environmentId: String) {
     if (environmentId.isBlank()) return
     boundId = environmentId
-    val env = EnvironmentRepository.get().get(environmentId)
+    val env = repo.get(environmentId)
     if (env != null) {
       _uiState.update {
         it.copy(
@@ -105,18 +145,32 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
+  fun cancelInstall() {
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    installer.cancelInstall(targetId)
+  }
+
+  fun retryInstall() {
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    installer.startHttpsInstall(targetId)
+  }
+
   fun onCommandInputChange(input: String) {
     AppLogger.debug("Terminal", "Command input changed (length=${input.length})")
     _uiState.update { it.copy(commandInput = input) }
   }
 
   fun sendCommand() {
+    if (_uiState.value.connectionState !is PtyConnectionState.Active) return
     val command = _uiState.value.commandInput
     ptyBridge.writeLine(command)
     _uiState.update { it.copy(commandInput = "") }
   }
 
   fun onExtraKeyPress(key: String) {
+    if (_uiState.value.connectionState !is PtyConnectionState.Active) return
     when (key) {
       "CTRL" -> {
         val next = !_uiState.value.ctrlArmed
@@ -147,6 +201,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
   }
 
   fun pasteFromClipboard() {
+    if (_uiState.value.connectionState !is PtyConnectionState.Active) return
     ptyBridge.pasteFromClipboard()
   }
 

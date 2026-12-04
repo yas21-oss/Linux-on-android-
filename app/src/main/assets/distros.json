@@ -1,0 +1,139 @@
+{
+  "schemaVersion": 1,
+  "distros": [
+    {
+      "id": "ubuntu",
+      "name": "Ubuntu",
+      "versionTag": "24.04 LTS",
+      "badgeCode": "UB",
+      "tagline": "General development & APT tooling",
+      "packageManager": "apt",
+      "defaultShell": "/bin/bash",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 310,
+      "baseDiskMb": 1150,
+      "resolverType": "ubuntu_base",
+      "resolverParam": "24.04",
+      "supportedArchs": ["arm64-v8a", "armeabi-v7a", "x86_64"]
+    },
+    {
+      "id": "debian",
+      "name": "Debian",
+      "versionTag": "12 Bookworm",
+      "badgeCode": "DB",
+      "tagline": "Stable upstream APT packages",
+      "packageManager": "apt",
+      "defaultShell": "/bin/bash",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 240,
+      "baseDiskMb": 890,
+      "resolverType": "lxc",
+      "resolverParam": "debian/bookworm",
+      "supportedArchs": ["arm64-v8a", "armeabi-v7a", "x86_64"]
+    },
+    {
+      "id": "kali",
+      "name": "Kali Linux",
+      "versionTag": "Rolling",
+      "badgeCode": "KL",
+      "tagline": "Security & auditing toolkit",
+      "packageManager": "apt",
+      "defaultShell": "/bin/bash",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 480,
+      "baseDiskMb": 1850,
+      "resolverType": "lxc",
+      "resolverParam": "kali/current",
+      "supportedArchs": ["arm64-v8a", "armeabi-v7a", "x86_64"]
+    },
+    {
+      "id": "arch",
+      "name": "Arch Linux ARM",
+      "versionTag": "Rolling",
+      "badgeCode": "AR",
+      "tagline": "Rolling release with pacman",
+      "packageManager": "pacman",
+      "defaultShell": "/bin/bash",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 360,
+      "baseDiskMb": 1350,
+      "resolverType": "arch",
+      "resolverParam": "archlinux/current",
+      "supportedArchs": ["arm64-v8a", "armeabi-v7a", "x86_64"],
+      "archives": {
+        "arm64-v8a": {
+          "url": "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+          "fileName": "ArchLinuxARM-aarch64-latest.tar.gz",
+          "sha256": null,
+          "sizeMb": 390
+        },
+        "armeabi-v7a": {
+          "url": "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-armv7-latest.tar.gz",
+          "fileName": "ArchLinuxARM-armv7-latest.tar.gz",
+          "sha256": null,
+          "sizeMb": 340
+        }
+      }
+    },
+    {
+      "id": "alpine",
+      "name": "Alpine Linux",
+      "versionTag": "3.20",
+      "badgeCode": "AL",
+      "tagline": "Minimal musl rootfs with apk",
+      "packageManager": "apk",
+      "defaultShell": "/bin/sh",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 42,
+      "baseDiskMb": 180,
+      "resolverType": "alpine",
+      "resolverParam": "v3.20",
+      "supportedArchs": ["arm64-v8a", "armeabi-v7a", "x86_64"]
+    },
+    {
+      "id": "fedora",
+      "name": "Fedora",
+      "versionTag": "41",
+      "badgeCode": "FD",
+      "tagline": "Modern RPM & DNF workstation",
+      "packageManager": "dnf",
+      "defaultShell": "/bin/bash",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 320,
+      "baseDiskMb": 1280,
+      "resolverType": "lxc",
+      "resolverParam": "fedora/41",
+      "supportedArchs": ["arm64-v8a", "x86_64"]
+    },
+    {
+      "id": "opensuse",
+      "name": "openSUSE",
+      "versionTag": "Tumbleweed",
+      "badgeCode": "OS",
+      "tagline": "Rolling RPM & Zypper toolchain",
+      "packageManager": "zypper",
+      "defaultShell": "/bin/bash",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 290,
+      "baseDiskMb": 1180,
+      "resolverType": "lxc",
+      "resolverParam": "opensuse/tumbleweed",
+      "supportedArchs": ["arm64-v8a", "x86_64"]
+    },
+    {
+      "id": "void",
+      "name": "Void Linux",
+      "versionTag": "Rolling",
+      "badgeCode": "VD",
+      "tagline": "Independent XBPS rolling distribution",
+      "packageManager": "xbps",
+      "defaultShell": "/bin/sh",
+      "desktopSupport": ["xfce", "lxde"],
+      "baseDownloadMb": 135,
+      "baseDiskMb": 520,
+      "resolverType": "lxc",
+      "resolverParam": "voidlinux/current",
+      "supportedArchs": ["arm64-v8a", "armeabi-v7a", "x86_64"]
+    }
+  ]
+}

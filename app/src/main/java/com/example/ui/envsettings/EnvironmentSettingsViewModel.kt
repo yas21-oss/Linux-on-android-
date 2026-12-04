@@ -9,6 +9,8 @@ import com.example.logging.AppLogger
 import com.example.model.AutoOpenTarget
 import com.example.model.DesktopResolutionPreset
 import com.example.model.EnvironmentSettings
+import com.example.runtime.RootCapabilityDetector
+import com.example.runtime.RootCapabilityInfo
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
@@ -23,6 +25,7 @@ data class EnvironmentSettingsUiState(
   val environmentId: String = "",
   val distroSummary: String = "",
   val settings: EnvironmentSettings = EnvironmentSettings(),
+  val rootCapability: RootCapabilityInfo = RootCapabilityDetector.detect(),
 )
 
 class EnvironmentSettingsViewModel(application: Application) : AndroidViewModel(application) {
@@ -46,8 +49,9 @@ class EnvironmentSettingsViewModel(application: Application) : AndroidViewModel(
       EnvironmentSettingsUiState(
         environmentId = environmentId,
         distroSummary =
-          if (env != null) "${env.distro.displayName} ${env.distro.versionTag}" else "",
+          if (env != null) "${env.distroDisplayName} ${env.distroVersionTag} (${env.targetArch})" else "",
         settings = initialSettings,
+        rootCapability = RootCapabilityDetector.detect(),
       )
   }
 
@@ -70,6 +74,11 @@ class EnvironmentSettingsViewModel(application: Application) : AndroidViewModel(
 
   fun onSelectAutoOpenTarget(target: AutoOpenTarget) {
     _uiState.update { it.copy(settings = it.settings.copy(autoOpenOnStart = target)) }
+  }
+
+  fun onToggleRootChroot(enabled: Boolean) {
+    if (enabled && !_uiState.value.rootCapability.isRootDetected) return
+    _uiState.update { it.copy(settings = it.settings.copy(useRootChroot = enabled)) }
   }
 
   fun saveEnvironmentSettings(id: String, settings: EnvironmentSettings) {

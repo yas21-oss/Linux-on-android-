@@ -1,5 +1,6 @@
 package com.example.navigation
 
+import android.net.Uri
 import androidx.annotation.StringRes
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircle
@@ -26,14 +27,23 @@ object LinuxBoxRoutes {
   const val AI_ARG_ENV_ID = "envId"
   const val AI_ASSISTANT = "ai_assistant?envId={$AI_ARG_ENV_ID}"
 
-  fun terminalRoute(envId: String): String = "terminal/$envId"
+  fun terminalRoute(envId: String): String = "terminal/${Uri.encode(envId)}"
 
-  fun desktopRoute(envId: String): String = "desktop/$envId"
+  fun desktopRoute(envId: String): String = "desktop/${Uri.encode(envId)}"
 
-  fun environmentSettingsRoute(envId: String): String = "environment_settings/$envId"
+  fun environmentSettingsRoute(envId: String): String =
+    "environment_settings/${Uri.encode(envId)}"
 
-  fun aiAssistantRoute(envId: String? = null): String =
-    if (envId.isNullOrBlank()) "ai_assistant?envId=" else "ai_assistant?envId=$envId"
+  fun aiAssistantRoute(envId: String? = null): String {
+    val clean = sanitizeOptionalEnvId(envId)
+    return if (clean == null) "ai_assistant" else "ai_assistant?envId=${Uri.encode(clean)}"
+  }
+
+  fun sanitizeOptionalEnvId(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty() || trimmed == "{$AI_ARG_ENV_ID}") return null
+    return trimmed
+  }
 }
 
 enum class BottomNavTab(

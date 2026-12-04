@@ -9,13 +9,16 @@ import com.example.firebase.CloudEnvironmentSyncRepository
 import com.example.logging.AppLogger
 import com.example.model.DefaultExtraPackages
 import com.example.model.DesktopOption
-import com.example.model.DistroOption
+import com.example.model.DistroCatalogEntry
 import com.example.model.EnvironmentConfig
 import com.example.model.EnvironmentSettings
 import com.example.model.ExtraPackageOption
 import com.example.model.formatMbSize
 import com.example.runtime.DistroCatalog
+import com.example.runtime.ProotBinaryResolver
+import com.example.runtime.ProotBinaryStatus
 import com.example.runtime.RootfsInstaller
+import com.example.runtime.Sanitizer
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
@@ -28,34 +31,107 @@ import kotlinx.coroutines.launch
 
 enum class RootfsSourceMode {
   OFFICIAL_HTTPS,
+  CUSTOM_URL,
   LOCAL_TARBALL,
 }
 
 data class CreateEnvironmentUiState(
   val config: EnvironmentConfig = EnvironmentConfig(),
   val passwordVisible: Boolean = false,
-  val availableDistros: List<DistroOption> = DistroOption.entries,
+  val availableCatalogDistros: List<DistroCatalogEntry> = emptyList(),
+  val availableArchs: List<String> = DistroCatalog.availableGuestArchs(),
+  val hostAbis: List<String> = ProotBinaryResolver.orderedHostAbis(),
   val availableDesktops: List<DesktopOption> = DesktopOption.entries,
   val availablePackages: List<ExtraPackageOption> = DefaultExtraPackages,
-  val estimatedDownloadSize: String =
-    formatMbSize(DistroOption.UBUNTU.baseDownloadMb + DesktopOption.NONE.extraDownloadMb),
-  val estimatedDiskSize: String =
-    formatMbSize(DistroOption.UBUNTU.baseDiskMb + DesktopOption.NONE.extraDiskMb),
+  val estimatedDownloadSize: String = formatMbSize(310),
+  val estimatedDiskSize: String = formatMbSize(1150),
   val sourceMode: RootfsSourceMode = RootfsSourceMode.OFFICIAL_HTTPS,
   val selectedTarballUri: Uri? = null,
   val selectedTarballName: String? = null,
-  val isDesktopSupportedForDistro: Boolean = true,
+  val isDesktopSupportedForSelected: Boolean = true,
+  val qemuNotice: String? = null,
   val createdEnvironmentId: String? = null,
   val errorMessage: String? = null,
 )
 
 class CreateEnvironmentViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
-  private val _uiState = MutableStateFlow(CreateEnvironmentUiState())
+  private val catalog = DistroCatalog.loadCatalog(appContext)
+  private val binaryStatus = ProotBinaryResolver.resolve(appContext)
+  private val defaultHostAbi = DistroCatalog.primarySupportedAbi()
+
+  private val _uiState = MutableStateFlow(buildInitialState())
   val uiState: StateFlow<CreateEnvironmentUiState> = _uiState.asStateFlow()
 
-  fun onSelectDistro(distro: DistroOption) {
-    updateConfig { it.copy(distro = distro) }
+  private fun buildInitialState(passwordVisible: Boolean = false): CreateEnvironmentUiState {
+    val firstEntry = catalog.firstOrNull()
+    val hostAbis = ProotBinaryResolver.orderedHostAbis()
+    val defaultArch =
+      firstEntry?.supportedArchs?.firstOrNull { it in hostAbis }
+        ?: firstEntry?.supportedArchs?.firstOrNull()
+        ?: defaultHostAbi
+    val initialConfig =
+      EnvironmentConfig(
+        distro = firstEntry?.toLegacyDistroOption() ?: com.example.model.DistroOption.UBUNTU,
+        distroId = firstEntry?.id ?: "ubuntu",
+        distroDisplayName = firstEntry?.displayName ?: "Ubuntu",
+        distroVersionTag = firstEntry?.versionTag ?: "24.04 LTS",
+        distroBadgeCode = firstEntry?.badgeCode ?: "UB",
+        targetArch = defaultArch,
+      )
+    return CreateEnvironmentUiState(
+      config = initialConfig,
+      passwordVisible = passwordVisible,
+      availableCatalogDistros = catalog,
+      availableArchs = firstEntry?.supportedArchs ?: DistroCatalog.availableGuestArchs(),
+      hostAbis = hostAbis,
+      estimatedDownloadSize = formatMbSize((firstEntry?.baseDownloadMb ?: 310)),
+      estimatedDiskSize = formatMbSize((firstEntry?.baseDiskMb ?: 1150)),
+      isDesktopSupportedForSelected = firstEntry?.desktopSupport?.isNotEmpty() ?: true,
+      qemuNotice = computeQemuNotice(defaultArch),
+    )
+  }
+
+  private fun computeQemuNotice(targetArch: String): String? {
+    val hostAbis = ProotBinaryResolver.orderedHostAbis()
+    if (!ProotBinaryResolver.requiresQemu(hostAbis, targetArch)) return null
+    val expectedLib = ProotBinaryResolver.expectedQemuLibName(targetArch)
+    val hasQemu = (binaryStatus as? ProotBinaryStatus.Ready)?.qemuBinaryFor(targetArch) != null
+    return if (hasQemu) {
+      "Cross-arch execution ($targetArch on ${hostAbis.firstOrNull() ?: "host"}) will invoke proot -q with bundled $expectedLib."
+    } else {
+      "$targetArch is not native to this device (${hostAbis.joinToString(", ")}). Bundle $expectedLib in jniLibs to enable proot -q emulation."
+    }
+  }
+
+  fun onSelectCatalogDistro(entry: DistroCatalogEntry) {
+    val hostAbis = ProotBinaryResolver.orderedHostAbis()
+    val chosenArch =
+      if (_uiState.value.config.targetArch in entry.supportedArchs) {
+        _uiState.value.config.targetArch
+      } else {
+        entry.supportedArchs.firstOrNull { it in hostAbis } ?: entry.supportedArchs.firstOrNull() ?: defaultHostAbi
+      }
+    updateConfig(entry) { current ->
+      val currentNameWasAuto =
+        current.name == "ubuntu-dev" ||
+          catalog.any { "${it.id}-dev" == current.name }
+      val nextName = if (currentNameWasAuto) "${entry.id}-dev" else current.name
+      current.copy(
+        name = nextName,
+        distro = entry.toLegacyDistroOption(),
+        distroId = entry.id,
+        distroDisplayName = entry.displayName,
+        distroVersionTag = entry.versionTag,
+        distroBadgeCode = entry.badgeCode,
+        targetArch = chosenArch,
+      )
+    }
+  }
+
+  fun onSelectTargetArch(arch: String) {
+    val entry = catalog.firstOrNull { it.id == _uiState.value.config.distroId }
+    updateConfig(entry) { it.copy(targetArch = Sanitizer.sanitizeTargetArch(arch, defaultHostAbi)) }
   }
 
   fun onNameChange(name: String) {
@@ -98,6 +174,14 @@ class CreateEnvironmentViewModel(application: Application) : AndroidViewModel(ap
     _uiState.update { it.copy(sourceMode = mode, errorMessage = null) }
   }
 
+  fun onCustomUrlChange(url: String) {
+    updateConfig { it.copy(customRootfsUrl = url) }
+  }
+
+  fun onCustomSha256Change(sha: String) {
+    updateConfig { it.copy(customSha256 = sha) }
+  }
+
   fun onLocalTarballSelected(uri: Uri?, displayName: String?) {
     _uiState.update {
       it.copy(
@@ -117,18 +201,43 @@ class CreateEnvironmentViewModel(application: Application) : AndroidViewModel(ap
       }
       return
     }
+    if (snapshot.sourceMode == RootfsSourceMode.CUSTOM_URL) {
+      val cleanUrl = Sanitizer.sanitizeOptionalHttpUrl(config.customRootfsUrl)
+      if (cleanUrl.isEmpty()) {
+        _uiState.update {
+          it.copy(errorMessage = "Please enter a valid https:// (or http://) rootfs archive URL")
+        }
+        return
+      }
+    }
+
+    val effectiveConfig =
+      if (snapshot.sourceMode == RootfsSourceMode.CUSTOM_URL) {
+        config.copy(
+          customRootfsUrl = Sanitizer.sanitizeOptionalHttpUrl(config.customRootfsUrl),
+          customSha256 = Sanitizer.sanitizeOptionalSha256(config.customSha256),
+        )
+      } else {
+        config.copy(customRootfsUrl = "", customSha256 = "")
+      }
 
     viewModelScope.launch(Dispatchers.IO) {
       try {
         val repo = EnvironmentRepository.get()
-        val env = repo.create(config)
+        val env = repo.create(effectiveConfig)
         AppLogger.info(
           "CreateEnvironment",
-          "Environment record created: ${env.id} (distro=${env.distro.id}, source=${snapshot.sourceMode})",
+          "Environment record created: ${env.id} (distro=${env.distroId}, arch=${env.targetArch}, source=${snapshot.sourceMode})",
         )
         val installer = RootfsInstaller.getInstance(appContext)
         when (snapshot.sourceMode) {
           RootfsSourceMode.OFFICIAL_HTTPS -> installer.startHttpsInstall(env.id)
+          RootfsSourceMode.CUSTOM_URL ->
+            installer.startHttpsInstall(
+              environmentId = env.id,
+              customUrlOverride = effectiveConfig.customRootfsUrl,
+              customSha256Override = effectiveConfig.customSha256.takeIf { it.isNotBlank() },
+            )
           RootfsSourceMode.LOCAL_TARBALL -> {
             val uri = snapshot.selectedTarballUri
             if (uri != null) {
@@ -147,7 +256,7 @@ class CreateEnvironmentViewModel(application: Application) : AndroidViewModel(ap
             CloudEnvironmentSyncRepository(appContext).createEnvironmentRecord(
               env = env,
               settings = initialSettings,
-              extraPackages = config.extraPackages.toList(),
+              extraPackages = effectiveConfig.extraPackages.toList(),
             )
           }
         }
@@ -160,21 +269,28 @@ class CreateEnvironmentViewModel(application: Application) : AndroidViewModel(ap
   }
 
   fun resetDefaults() {
-    _uiState.update {
-      CreateEnvironmentUiState(passwordVisible = it.passwordVisible)
-    }
+    _uiState.update { buildInitialState(passwordVisible = it.passwordVisible) }
   }
 
-  private fun updateConfig(transform: (EnvironmentConfig) -> EnvironmentConfig) {
+  private fun updateConfig(
+    catalogOverride: DistroCatalogEntry? = null,
+    transform: (EnvironmentConfig) -> EnvironmentConfig,
+  ) {
     _uiState.update { state ->
       val nextConfig = transform(state.config)
-      val downloadMb = nextConfig.distro.baseDownloadMb + nextConfig.desktop.extraDownloadMb
-      val diskMb = nextConfig.distro.baseDiskMb + nextConfig.desktop.extraDiskMb
+      val entry =
+        catalogOverride ?: state.availableCatalogDistros.firstOrNull { it.id == nextConfig.distroId }
+      val baseDl = entry?.baseDownloadMb ?: nextConfig.distro.baseDownloadMb
+      val baseDisk = entry?.baseDiskMb ?: nextConfig.distro.baseDiskMb
+      val downloadMb = baseDl + nextConfig.desktop.extraDownloadMb
+      val diskMb = baseDisk + nextConfig.desktop.extraDiskMb
       state.copy(
         config = nextConfig,
+        availableArchs = entry?.supportedArchs ?: DistroCatalog.availableGuestArchs(),
         estimatedDownloadSize = formatMbSize(downloadMb),
         estimatedDiskSize = formatMbSize(diskMb),
-        isDesktopSupportedForDistro = DistroCatalog.isDesktopOfficiallySupported(nextConfig.distro),
+        isDesktopSupportedForSelected = entry?.desktopSupport?.isNotEmpty() ?: true,
+        qemuNotice = computeQemuNotice(nextConfig.targetArch),
         errorMessage = null,
       )
     }

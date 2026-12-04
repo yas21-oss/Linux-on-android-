@@ -115,4 +115,16 @@
     <string name="ai_clear_button">Reset chat</string>
     <string name="ai_copy_response">Copy</string>
     <string name="ai_insert_command">Paste to Terminal</string>
+    <string name="create_section_arch">Target Architecture</string>
+    <string name="create_source_custom_url">Custom URL</string>
+    <string name="create_custom_url_label">Rootfs Archive URL (https://)</string>
+    <string name="create_custom_sha_label">Expected SHA-256 (optional)</string>
+    <string name="create_nonroot_kernel_note">Runs in user-space PRoot without root. Kernel drivers and modules cannot be loaded without root access.</string>
+    <string name="env_settings_section_execution">Execution &amp; Kernel Mode</string>
+    <string name="env_settings_root_chroot_title">Optional Root Mode (chroot)</string>
+    <string name="env_settings_root_chroot_available">Root su detected at %1$s. Uses chroot instead of PRoot when enabled.</string>
+    <string name="env_settings_root_chroot_unavailable">No root su binary detected. PRoot user-space mode is active; kernel drivers cannot be loaded.</string>
+    <string name="settings_battery_protection_title">Allow Background Downloads</string>
+    <string name="settings_battery_protection_granted">Unrestricted background battery enabled</string>
+    <string name="settings_battery_protection_prompt">Prevent Android from killing long rootfs installs on low-RAM devices</string>
 </resources>

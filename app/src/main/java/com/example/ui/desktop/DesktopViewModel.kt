@@ -6,8 +6,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.EnvironmentRepository
 import com.example.data.SettingsRepository
 import com.example.logging.AppLogger
+import com.example.model.DesktopOption
 import com.example.runtime.DesktopLaunchResult
 import com.example.runtime.ProotBinaryStatus
+import com.example.runtime.RootfsInstallState
+import com.example.runtime.RootfsInstaller
 import com.example.runtime.VncDesktopLauncher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +22,7 @@ import kotlinx.coroutines.launch
 data class DesktopUiState(
   val environmentId: String = "",
   val environmentName: String = "ubuntu-dev",
+  val desktopName: String = "XFCE",
   val url: String = "about:blank",
   val isFullscreen: Boolean = false,
   val statusLabel: String = "Standby • about:blank",
@@ -26,6 +30,8 @@ data class DesktopUiState(
   val hardwareAcceleration: Boolean = true,
   val isLaunching: Boolean = false,
   val launchProgress: String = "",
+  val isBlockedNotReady: Boolean = false,
+  val activeInstallState: RootfsInstallState? = null,
   val missingBinaries: ProotBinaryStatus.Missing? = null,
   val errorMessage: String? = null,
   val disconnected: Boolean = false,
@@ -37,6 +43,8 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
   private val appContext = application.applicationContext
   private val desktopLauncher = VncDesktopLauncher(appContext)
   private val settingsRepository = SettingsRepository.getInstance(appContext)
+  private val installer = RootfsInstaller.getInstance(appContext)
+  private val repo = EnvironmentRepository.get()
 
   private val _uiState = MutableStateFlow(DesktopUiState())
   val uiState: StateFlow<DesktopUiState> = _uiState.asStateFlow()
@@ -48,6 +56,21 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     viewModelScope.launch {
       settingsRepository.settingsFlow.collect { saved ->
         _uiState.update { it.copy(hardwareAcceleration = saved.hardwareAcceleration) }
+      }
+    }
+
+    viewModelScope.launch {
+      installer.installStates.collect { states ->
+        val id = boundId
+        if (id.isBlank()) return@collect
+        val installState = states[id]
+        val env = repo.get(id)
+        if (_uiState.value.isBlockedNotReady) {
+          _uiState.update { it.copy(activeInstallState = installState) }
+          if (installState == null && env?.isReady == true && installer.isEnvironmentReady(id)) {
+            launchSession(id)
+          }
+        }
       }
     }
   }
@@ -66,20 +89,38 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     launchSession(targetId)
   }
 
+  fun retryInstall() {
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    installer.startHttpsInstall(targetId)
+  }
+
+  fun cancelInstall() {
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    installer.cancelInstall(targetId)
+  }
+
   private fun launchSession(environmentId: String) {
     boundId = environmentId
-    val env = EnvironmentRepository.get().get(environmentId)
+    val env = repo.get(environmentId)
     val envName = env?.name ?: environmentId
+    val desktopName =
+      if (env == null || env.desktop == DesktopOption.NONE) DesktopOption.XFCE.displayName
+      else env.desktop.displayName
 
     launchJob?.cancel()
     _uiState.update {
       it.copy(
         environmentId = environmentId,
         environmentName = envName,
+        desktopName = desktopName,
         url = "about:blank",
-        statusLabel = "Launching XFCE / noVNC...",
+        statusLabel = "Launching $desktopName / noVNC...",
         isLaunching = true,
         launchProgress = "Checking PRoot runtime & display configuration...",
+        isBlockedNotReady = false,
+        activeInstallState = null,
         missingBinaries = null,
         errorMessage = null,
         disconnected = false,
@@ -97,13 +138,16 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
           is DesktopLaunchResult.Ready -> {
             _uiState.update {
               it.copy(
+                desktopName = result.desktopName,
                 url = result.novncUrl,
                 isLaunching = false,
                 launchProgress = "",
+                isBlockedNotReady = false,
+                activeInstallState = null,
                 missingBinaries = null,
                 errorMessage = null,
                 disconnected = false,
-                statusLabel = "127.0.0.1:${result.novncPort} • ${result.geometry}",
+                statusLabel = "127.0.0.1:${result.novncPort} • ${result.desktopName} • ${result.geometry}",
               )
             }
           }
@@ -114,9 +158,30 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
                 url = "about:blank",
                 isLaunching = false,
                 launchProgress = "",
+                isBlockedNotReady = false,
                 missingBinaries = result.status,
                 errorMessage = null,
                 statusLabel = "PRoot binaries missing",
+              )
+            }
+          }
+
+          is DesktopLaunchResult.NotReady -> {
+            _uiState.update {
+              it.copy(
+                url = "about:blank",
+                isLaunching = false,
+                launchProgress = "",
+                isBlockedNotReady = true,
+                activeInstallState = result.installState,
+                missingBinaries = null,
+                errorMessage = null,
+                statusLabel =
+                  if (result.installState?.isActive == true) {
+                    "${result.installState.stage.label} • Blocked until READY"
+                  } else {
+                    "Rootfs not ready"
+                  },
               )
             }
           }
@@ -127,6 +192,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
                 url = "about:blank",
                 isLaunching = false,
                 launchProgress = "",
+                isBlockedNotReady = false,
                 missingBinaries = null,
                 errorMessage = result.message,
                 statusLabel = "Desktop error",

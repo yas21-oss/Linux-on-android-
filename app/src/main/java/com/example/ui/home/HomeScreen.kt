@@ -1,8 +1,12 @@
 package com.example.ui.home
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +37,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Delete
@@ -86,6 +91,7 @@ import com.example.model.AutoOpenTarget
 import com.example.model.DesktopOption
 import com.example.model.EnvironmentStatus
 import com.example.model.LinuxEnvironment
+import com.example.runtime.BatteryOptimizationHelper
 import com.example.runtime.ProotBinaryStatus
 import com.example.runtime.RootfsInstallStage
 import com.example.runtime.RootfsInstallState
@@ -119,6 +125,19 @@ fun HomeScreen(
   val context = LocalContext.current
   var pendingTarballEnvId by remember { mutableStateOf<String?>(null) }
 
+  val notificationLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
+  val requestNotificationsIfNeeded = {
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+          PackageManager.PERMISSION_GRANTED
+    ) {
+      runCatching { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    }
+  }
+
   val tarballPicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       val envId = pendingTarballEnvId
@@ -130,6 +149,7 @@ fun HomeScreen(
             Intent.FLAG_GRANT_READ_URI_PERMISSION,
           )
         }
+        requestNotificationsIfNeeded()
         viewModel.importLocalTarball(envId, uri)
       }
     }
@@ -266,6 +286,21 @@ fun HomeScreen(
         }
       }
 
+      val hasActiveInstall =
+        remember(uiState.installStates) { uiState.installStates.values.any { it.isActive } }
+      val showBatteryPrompt =
+        hasActiveInstall && !BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+
+      if (showBatteryPrompt) {
+        BatteryOptimizationPromptBanner(
+          onRequestIgnore = {
+            BatteryOptimizationHelper.createIgnoreBatteryOptimizationsIntent(context)?.let { intent ->
+              runCatching { context.startActivity(intent) }
+            }
+          }
+        )
+      }
+
       if (uiState.environments.isEmpty()) {
         EmptyEnvironmentsState(
           useWideLayout = useWideLayout,
@@ -280,6 +315,7 @@ fun HomeScreen(
           environments = uiState.environments,
           selectedEnvironment = selectedEnv,
           runningCount = runningCount,
+          isRootDetected = uiState.isRootDetected,
           missingBinaryStatus = missingBinaryStatus,
           installStates = uiState.installStates,
           runtimeErrors = uiState.runtimeErrors,
@@ -293,7 +329,10 @@ fun HomeScreen(
           onStop = viewModel::stopEnvironment,
           onRestart = viewModel::restartEnvironment,
           onDelete = viewModel::deleteEnvironment,
-          onInstallHttps = viewModel::installHttps,
+          onInstallHttps = { envId ->
+            requestNotificationsIfNeeded()
+            viewModel.installHttps(envId)
+          },
           onImportTarball = { envId ->
             pendingTarballEnvId = envId
             tarballPicker.launch(
@@ -331,6 +370,7 @@ fun HomeScreen(
               EnvironmentSummaryBanner(
                 totalCount = uiState.environments.size,
                 runningCount = runningCount,
+                isRootDetected = uiState.isRootDetected,
               )
             }
 
@@ -356,7 +396,10 @@ fun HomeScreen(
                 onStop = { viewModel.stopEnvironment(env.id) },
                 onRestart = { viewModel.restartEnvironment(env.id) },
                 onDelete = { viewModel.deleteEnvironment(env.id) },
-                onInstallHttps = { viewModel.installHttps(env.id) },
+                onInstallHttps = {
+                  requestNotificationsIfNeeded()
+                  viewModel.installHttps(env.id)
+                },
                 onImportTarball = {
                   pendingTarballEnvId = env.id
                   tarballPicker.launch(
@@ -443,10 +486,49 @@ private fun EmptyEnvironmentsState(
 }
 
 @Composable
+private fun BatteryOptimizationPromptBanner(onRequestIgnore: () -> Unit) {
+  Surface(
+    shape = CyberCutShape(8.dp),
+    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.28f),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary),
+    modifier =
+      Modifier.fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 4.dp)
+        .testTag("home_battery_optimization_banner"),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Icon(
+        imageVector = Icons.Outlined.BatteryChargingFull,
+        contentDescription = null,
+        tint = MaterialTheme.colorScheme.secondary,
+        modifier = Modifier.size(18.dp),
+      )
+      Text(
+        text = stringResource(R.string.settings_battery_protection_prompt),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.weight(1f),
+      )
+      TextButton(
+        onClick = onRequestIgnore,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+      ) {
+        Text(text = "Allow")
+      }
+    }
+  }
+}
+
+@Composable
 private fun HomeTwoPaneLayout(
   environments: List<LinuxEnvironment>,
   selectedEnvironment: LinuxEnvironment?,
   runningCount: Int,
+  isRootDetected: Boolean,
   missingBinaryStatus: ProotBinaryStatus.Missing?,
   installStates: Map<String, RootfsInstallState>,
   runtimeErrors: Map<String, String>,
@@ -492,6 +574,7 @@ private fun HomeTwoPaneLayout(
         EnvironmentSummaryBanner(
           totalCount = environments.size,
           runningCount = runningCount,
+          isRootDetected = isRootDetected,
         )
       }
 
@@ -557,7 +640,7 @@ private fun EnvironmentListRow(
         contentAlignment = Alignment.Center,
       ) {
         Text(
-          text = environment.distro.badgeCode,
+          text = environment.distroBadgeCode,
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.primary,
           fontWeight = FontWeight.Bold,
@@ -575,7 +658,7 @@ private fun EnvironmentListRow(
           overflow = TextOverflow.Ellipsis,
         )
         Text(
-          text = "${environment.distro.displayName} ${environment.distro.versionTag}",
+          text = "${environment.distroDisplayName} ${environment.distroVersionTag} • ${environment.targetArch}",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
@@ -642,7 +725,7 @@ private fun EnvironmentDetailPane(
           contentAlignment = Alignment.Center,
         ) {
           Text(
-            text = environment.distro.badgeCode,
+            text = environment.distroBadgeCode,
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.primary,
             fontWeight = FontWeight.Bold,
@@ -658,7 +741,7 @@ private fun EnvironmentDetailPane(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "${environment.distro.displayName} ${environment.distro.versionTag}",
+            text = "${environment.distroDisplayName} ${environment.distroVersionTag} • ${environment.targetArch}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -726,12 +809,14 @@ private fun EnvironmentDetailPane(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+      val canLaunch = environment.isReady && !(installState?.isActive == true)
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         CyberButton(
           onClick = onOpenTerminal,
+          enabled = canLaunch,
           style = CyberButtonStyle.TONAL,
           modifier = Modifier.weight(1f).testTag("detail_open_terminal_${environment.id}"),
         ) {
@@ -746,6 +831,7 @@ private fun EnvironmentDetailPane(
 
         CyberButton(
           onClick = onOpenDesktop,
+          enabled = canLaunch,
           style = CyberButtonStyle.OUTLINED,
           modifier = Modifier.weight(1f).testTag("detail_open_desktop_${environment.id}"),
         ) {
@@ -765,6 +851,7 @@ private fun EnvironmentDetailPane(
       ) {
         CyberButton(
           onClick = if (isRunning) onStop else onStart,
+          enabled = canLaunch || isRunning,
           style = if (isRunning) CyberButtonStyle.OUTLINED else CyberButtonStyle.TONAL,
           modifier = Modifier.weight(1f).testTag("detail_toggle_power_${environment.id}"),
         ) {
@@ -783,6 +870,7 @@ private fun EnvironmentDetailPane(
 
         CyberButton(
           onClick = onRestart,
+          enabled = canLaunch,
           style = CyberButtonStyle.OUTLINED,
           modifier = Modifier.weight(1f).testTag("detail_restart_${environment.id}"),
         ) {
@@ -854,7 +942,11 @@ private fun DetailSpecTile(label: String, value: String, modifier: Modifier = Mo
 }
 
 @Composable
-private fun EnvironmentSummaryBanner(totalCount: Int, runningCount: Int) {
+private fun EnvironmentSummaryBanner(
+  totalCount: Int,
+  runningCount: Int,
+  isRootDetected: Boolean = false,
+) {
   val extendedColors = LocalLinuxBoxColors.current
   val gradientBrush =
     Brush.horizontalGradient(
@@ -875,12 +967,22 @@ private fun EnvironmentSummaryBanner(totalCount: Int, runningCount: Int) {
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+      Column(
+        modifier = Modifier.weight(1f).padding(end = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
         CyberSectionLabel(text = "WORKSPACE OVERVIEW")
         Text(
           text = "$runningCount active of $totalCount environments",
           style = MaterialTheme.typography.titleMedium,
           color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+          text =
+            if (isRootDetected) "PRoot default (Root chroot optional in Settings)"
+            else "Non-root PRoot user-space • Kernel drivers unavailable",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
 
@@ -889,7 +991,7 @@ private fun EnvironmentSummaryBanner(totalCount: Int, runningCount: Int) {
         color = extendedColors.runningContainer,
       ) {
         Text(
-          text = "PROOT",
+          text = if (isRootDetected) "PROOT/SU" else "PROOT",
           style = MaterialTheme.typography.labelMedium,
           color = extendedColors.runningText,
           modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -942,7 +1044,7 @@ private fun EnvironmentCard(
           contentAlignment = Alignment.Center,
         ) {
           Text(
-            text = environment.distro.badgeCode,
+            text = environment.distroBadgeCode,
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.primary,
             fontWeight = FontWeight.Bold,
@@ -960,7 +1062,7 @@ private fun EnvironmentCard(
             overflow = TextOverflow.Ellipsis,
           )
           Text(
-            text = "${environment.distro.displayName} ${environment.distro.versionTag}",
+            text = "${environment.distroDisplayName} ${environment.distroVersionTag} • ${environment.targetArch}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -1059,8 +1161,8 @@ private fun EnvironmentCard(
         MetadataChip(
           label =
             if (isRunning) environment.uptimeLabel
-            else if (environment.installed) environment.diskUsageLabel
-            else "Rootfs missing"
+            else if (environment.isReady) environment.diskUsageLabel
+            else environment.installStatus.label
         )
       }
 
@@ -1076,6 +1178,7 @@ private fun EnvironmentCard(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+      val canLaunch = environment.isReady && !(installState?.isActive == true)
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1083,6 +1186,7 @@ private fun EnvironmentCard(
       ) {
         CyberButton(
           onClick = onOpenTerminal,
+          enabled = canLaunch,
           style = CyberButtonStyle.TONAL,
           modifier = Modifier.weight(1f).testTag("open_terminal_${environment.id}"),
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -1102,6 +1206,7 @@ private fun EnvironmentCard(
 
         CyberButton(
           onClick = onOpenDesktop,
+          enabled = canLaunch,
           style = CyberButtonStyle.OUTLINED,
           modifier = Modifier.weight(1f).testTag("open_desktop_${environment.id}"),
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -1121,6 +1226,7 @@ private fun EnvironmentCard(
 
         CyberButton(
           onClick = if (isRunning) onStop else onStart,
+          enabled = canLaunch || isRunning,
           style = if (isRunning) CyberButtonStyle.OUTLINED else CyberButtonStyle.TONAL,
           modifier = Modifier.testTag("toggle_power_${environment.id}"),
           contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
