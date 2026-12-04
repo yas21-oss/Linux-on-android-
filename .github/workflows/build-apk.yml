@@ -6,7 +6,7 @@ on:
       - main
       - master
     tags:
-      - "v*"
+      - "v*.*.*"
   pull_request:
     branches:
       - main
@@ -16,14 +16,20 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: yas-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-apk:
-    name: Test, Build APK & Publish Release
+    name: Version, Test, Build APK & Publish Release
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout full repository history and tags
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -64,7 +70,21 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Ensure debug keystore and secrets defaults exist
+      - name: Compute next Semantic Version and Version Code
+        id: semver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          python3 .github/scripts/compute_version.py
+
+      - name: Run Release Script Unit Tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
+
+      - name: Ensure debug keystore and CI secrets defaults exist
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
@@ -88,7 +108,7 @@ jobs:
             echo "Decoding debug.keystore from DEBUG_KEYSTORE_BASE64 secret..."
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > debug.keystore
           else
-            echo "debug.keystore.base64 not found in checkout; generating debug.keystore with keytool..."
+            echo "debug.keystore.base64 not found in checkout; generating ephemeral debug.keystore..."
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storetype PKCS12 \
@@ -102,60 +122,155 @@ jobs:
           fi
           test -s debug.keystore
 
-      - name: Run unit tests and build Debug APK
-        run: gradle --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug
+      - name: Run unit tests and build Debug APK (${{ steps.semver.outputs.tag }})
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.semver.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.semver.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug
 
       - name: Build signed Release APK (when release keystore secrets are configured)
+        id: release_build
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > my-upload-key.jks
-            export KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
-            gradle --no-daemon --console=plain :app:assembleRelease
-          else
-            echo "Release keystore secrets not set; skipping release APK."
-          fi
-
-      - name: Package APK outputs
+          ANDROID_VERSION_NAME: ${{ steps.semver.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.semver.outputs.version_code }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/YAS-debug.apk
-          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
-            cp app/build/outputs/apk/release/app-release.apk dist/YAS-release.apk
+          if [ -n "$KEYSTORE_BASE64" ] || [ -n "$STORE_PASSWORD" ] || [ -n "$KEY_PASSWORD" ]; then
+            if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "Incomplete release signing secrets: KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD must all be set." >&2
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > my-upload-key.jks
+            test -s my-upload-key.jks
+            export KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
+            gradle --no-daemon --console=plain :app:assembleRelease
+            echo "has_release_apk=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release keystore secrets not configured; publishing verified debug-signed build."
+            echo "has_release_apk=false" >> "$GITHUB_OUTPUT"
           fi
-          ls -lh dist/
 
-      - name: Upload APK artifact
+      - name: Verify APK files, signatures, and generate SHA-256 checksums
+        id: package
+        run: |
+          set -euo pipefail
+          VERSION_TAG="${{ steps.semver.outputs.tag }}"
+          mkdir -p dist
+
+          DEBUG_APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$DEBUG_APK_SRC" ]; then
+            echo "Expected Debug APK missing or empty at $DEBUG_APK_SRC" >&2
+            exit 1
+          fi
+          cp "$DEBUG_APK_SRC" "dist/YAS-${VERSION_TAG}-debug.apk"
+
+          RELEASE_APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ "${{ steps.release_build.outputs.has_release_apk }}" = "true" ]; then
+            if [ ! -s "$RELEASE_APK_SRC" ]; then
+              echo "Expected signed Release APK missing or empty at $RELEASE_APK_SRC" >&2
+              exit 1
+            fi
+            cp "$RELEASE_APK_SRC" "dist/YAS-${VERSION_TAG}-release.apk"
+          fi
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner binary not found under $ANDROID_HOME/build-tools" >&2
+            exit 1
+          fi
+
+          for apk in dist/*.apk; do
+            test -s "$apk"
+            echo "Verifying APK signature: $apk"
+            "$APKSIGNER" verify --print-certs "$apk" >/dev/null
+          done
+
+          (
+            cd dist
+            sha256sum *.apk > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload workflow APK artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: yas-apk-${{ github.run_number }}
-          path: dist/*.apk
+          name: yas-apk-${{ steps.semver.outputs.tag }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publish GitHub Release with APK
-        if: github.event_name != 'pull_request'
+      - name: Check duplicate release and publish GitHub Release (${{ steps.semver.outputs.tag }})
+        if: |
+          github.event_name != 'pull_request' &&
+          (github.event.head_commit == null || !contains(github.event.head_commit.message, '[skip release]')) &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-            TITLE="YAS ${{ github.ref_name }}"
-          else
-            TAG="v1.0.${{ github.run_number }}"
-            TITLE="YAS v1.0.${{ github.run_number }}"
-          fi
+          TAG="${{ steps.semver.outputs.tag }}"
+          VERSION="${{ steps.semver.outputs.version }}"
+          VERSION_CODE="${{ steps.semver.outputs.version_code }}"
+          RELEASE_DATE="${{ steps.semver.outputs.release_date }}"
+          PREV_TAG="${{ steps.semver.outputs.previous_tag }}"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.apk --clobber
-          else
-            gh release create "$TAG" dist/*.apk \
-              --target "${{ github.sha }}" \
-              --title "$TITLE" \
-              --generate-notes \
-              --latest
+            echo "Release $TAG already exists; refusing to overwrite or create a duplicate release." >&2
+            exit 1
           fi
+
+          CHANGELOG=""
+          if [ -n "$PREV_TAG" ] && git rev-parse --verify --quiet "${PREV_TAG}^{commit}" >/dev/null; then
+            NOTES_JSON="$(gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="${{ github.sha }}" -f previous_tag_name="$PREV_TAG" || true)"
+          else
+            NOTES_JSON="$(gh api "repos/${{ github.repository }}/releases/generate-notes" -f tag_name="$TAG" -f target_commitish="${{ github.sha }}" || true)"
+          fi
+          if [ -n "$NOTES_JSON" ]; then
+            CHANGELOG="$(printf '%s' "$NOTES_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("body",""))' 2>/dev/null || true)"
+          fi
+          if [ -z "$CHANGELOG" ]; then
+            if [ -n "$PREV_TAG" ] && git rev-parse --verify --quiet "${PREV_TAG}^{commit}" >/dev/null; then
+              COMMITS_LIST="$(git log "${PREV_TAG}..HEAD" --pretty=format:'- %s (%h)')"
+            else
+              COMMITS_LIST="$(git log -n 20 --pretty=format:'- %s (%h)')"
+            fi
+            CHANGELOG="$(printf '### Changes\n\n%s' "${COMMITS_LIST:-- Automated release build}")"
+          fi
+
+          if [ "${{ steps.release_build.outputs.has_release_apk }}" = "true" ]; then
+            BUILD_FLAVOR="Signed Release APK + Debug APK"
+          else
+            BUILD_FLAVOR="Debug APK (configure KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD secrets for Release APK)"
+          fi
+
+          {
+            echo "## YAS $TAG"
+            echo ""
+            echo "- **Version:** \`$VERSION\` (\`versionCode $VERSION_CODE\`)"
+            echo "- **Release Date:** $RELEASE_DATE"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Build Artifacts:** $BUILD_FLAVOR"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "$CHANGELOG"
+          } > dist/RELEASE_NOTES.md
+
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt \
+            --target "${{ github.sha }}" \
+            --title "YAS $TAG" \
+            --notes-file dist/RELEASE_NOTES.md \
+            --latest
+
+      - name: Clean up temporary CI signing files
+        if: always()
+        run: rm -f debug.keystore my-upload-key.jks

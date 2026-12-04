@@ -13,11 +13,25 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
+    val resolvedVersionCode =
+      providers
+        .environmentVariable("ANDROID_VERSION_CODE")
+        .orElse(providers.gradleProperty("android.versionCode"))
+        .orNull
+        ?.toIntOrNull()
+        ?.coerceAtLeast(1) ?: 1
+    val resolvedVersionName =
+      providers
+        .environmentVariable("ANDROID_VERSION_NAME")
+        .orElse(providers.gradleProperty("android.versionName"))
+        .orNull
+        ?.takeIf { it.isNotBlank() } ?: "1.0.0"
+
     applicationId = "com.aistudio.linuxbox.kxmpzq"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

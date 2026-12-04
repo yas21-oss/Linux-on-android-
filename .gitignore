@@ -18,8 +18,10 @@ local.properties
 .env.*
 !.env.example
 debug.keystore
+debug.keystore.base64
 *.keystore
 *.jks
 *.p12
+app/google-services.json
 service-account*.json
 *-debug.log

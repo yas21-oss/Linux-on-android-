@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -155,13 +156,9 @@ class EnvironmentManagerRobolectricTest {
 
     composeTestRule.waitUntil(5_000L) {
       composeTestRule
-        .onAllNodesWithTag("create_snackbar_host")
+        .onAllNodesWithText("An environment named \"ubuntu-dev\" already exists")
         .fetchSemanticsNodes()
-        .isNotEmpty() &&
-        composeTestRule
-          .onAllNodesWithTag("create_submit_button")
-          .fetchSemanticsNodes()
-          .isNotEmpty()
+        .isNotEmpty()
     }
     composeTestRule
       .onNodeWithText("An environment named \"ubuntu-dev\" already exists")

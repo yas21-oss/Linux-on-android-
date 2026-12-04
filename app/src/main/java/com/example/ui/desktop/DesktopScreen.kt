@@ -457,7 +457,8 @@ private fun DesktopWebView(
   onReconnect: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val isStandby = url.isBlank() || url.equals("about:blank", ignoreCase = true)
+  val safeUrl = remember(url) { sanitizeLoopbackDesktopUrl(url) }
+  val isStandby = safeUrl == null
   if (isStandby) {
     DesktopStandbyViewport(
       environmentName = environmentName,
@@ -467,8 +468,9 @@ private fun DesktopWebView(
     )
     return
   }
+  val targetUrl = safeUrl!!
 
-  var rendererCrashed by rememberSaveable(url) { mutableStateOf(false) }
+  var rendererCrashed by rememberSaveable(targetUrl) { mutableStateOf(false) }
   var webViewKey by remember { mutableIntStateOf(0) }
   var lastReloadNonce by remember { mutableIntStateOf(reloadNonce) }
   var lastKeyboardNonce by remember { mutableIntStateOf(keyboardTriggerNonce) }
@@ -565,12 +567,21 @@ private fun DesktopWebView(
             }
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             isFocusable = true
             isFocusableInTouchMode = true
             webViewClient =
               object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                  view: WebView?,
+                  request: WebResourceRequest?,
+                ): Boolean {
+                  val nextUrl = request?.url?.toString()
+                  return nextUrl == null || sanitizeLoopbackDesktopUrl(nextUrl) == null
+                }
                 override fun onReceivedError(
                   view: WebView?,
                   request: WebResourceRequest?,
@@ -628,11 +639,11 @@ private fun DesktopWebView(
                   return super.onRenderProcessGone(view, detail)
                 }
               }
-            tag = url
+            tag = targetUrl
             webViewHolder.instance = this
             post {
               if (getTag(R.id.webview_destroyed_tag) != true) {
-                loadUrl(url)
+                loadUrl(targetUrl)
               }
             }
           }
@@ -647,9 +658,9 @@ private fun DesktopWebView(
             "window.__yasTouchMode='${if (dragMode) "direct" else "trackpad"}';",
             null,
           )
-          if (webView.getTag(R.id.webview_destroyed_tag) != true && webView.tag != url) {
-            webView.tag = url
-            webView.loadUrl(url)
+          if (webView.getTag(R.id.webview_destroyed_tag) != true && webView.tag != targetUrl) {
+            webView.tag = targetUrl
+            webView.loadUrl(targetUrl)
           }
         },
         onRelease = { webView ->
@@ -725,6 +736,19 @@ private fun DesktopStandbyViewport(
         }
       }
     }
+  }
+}
+
+private fun sanitizeLoopbackDesktopUrl(rawUrl: String): String? {
+  val trimmed = rawUrl.trim()
+  if (trimmed.isEmpty() || trimmed.equals("about:blank", ignoreCase = true)) return null
+  val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+  val scheme = parsed.scheme?.lowercase()
+  val host = parsed.host?.lowercase()
+  return if ((scheme == "http" || scheme == "https") && (host == "127.0.0.1" || host == "localhost")) {
+    trimmed
+  } else {
+    null
   }
 }
 
