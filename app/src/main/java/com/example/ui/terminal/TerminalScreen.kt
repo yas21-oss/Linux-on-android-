@@ -316,11 +316,26 @@ fun TerminalScreen(
         }
 
         is PtyConnectionState.Exited -> {
+          val exitTitle =
+            when (conn.exitCode) {
+              0 -> "PTY Session Ended (exit 0)"
+              127 -> "Command Not Found (exit 127)"
+              126 -> "Permission Denied (exit 126)"
+              else -> "PTY Session Failed (exit ${conn.exitCode})"
+            }
+          val exitMessage =
+            when (conn.exitCode) {
+              0 -> "The shell (${conn.targetCommand}) exited cleanly with status 0."
+              127 -> "Command not found: ${conn.targetCommand}. The shell or required shared library was not found inside rootfs. Open Settings -> View log for full PRoot launch diagnostics."
+              126 -> "Permission denied executing ${conn.targetCommand}. Check execute permissions in rootfs."
+              else -> "Shell process (${conn.targetCommand}) exited with non-zero status ${conn.exitCode}. Open Settings -> View log for full PRoot launch diagnostics."
+            }
           TerminalStatusCard(
-            title = "PTY Session Ended (exit ${conn.exitCode})",
-            message = "The shell inside PRoot exited cleanly with status ${conn.exitCode}.",
+            title = exitTitle,
+            message = exitMessage,
             actionLabel = "Reconnect PTY",
             onAction = { viewModel.reconnect() },
+            isError = conn.exitCode != 0,
           )
         }
 

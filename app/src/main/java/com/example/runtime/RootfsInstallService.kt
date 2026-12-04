@@ -64,7 +64,7 @@ class RootfsInstallService : Service() {
       ACTION_CANCEL -> {
         if (safeId != null) {
           activeTasks.remove(safeId)?.cancel()
-          installer.cancelInstall(safeId)
+          installer.cancelInstall(safeId, notifyService = false)
         }
         stopIfIdle()
       }

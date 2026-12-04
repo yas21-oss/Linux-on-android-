@@ -20,11 +20,32 @@ data class ResolvedDistroArchive(
   val url: String,
   val fileName: String,
   val expectedSha256: String? = null,
+  val mirrorUrls: List<String> = listOf(url),
 )
 
 object DistroCatalog {
   private const val USER_AGENT = "YAS-Android-LinuxManager/1.0"
   private const val ASSET_FILE = "distros.json"
+
+  val ALPINE_MIRRORS =
+    listOf(
+      "https://dl-cdn.alpinelinux.org/alpine/",
+      "https://mirrors.edge.kernel.org/alpine/",
+      "https://mirror.leaseweb.com/alpine/",
+    )
+
+  val LXC_MIRRORS =
+    listOf(
+      "https://images.linuxcontainers.org/images/",
+      "https://uk.images.linuxcontainers.org/images/",
+      "https://us.images.linuxcontainers.org/images/",
+    )
+
+  val UBUNTU_MIRRORS =
+    listOf(
+      "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/",
+      "https://old-releases.ubuntu.com/releases/ubuntu-base/releases/24.04/release/",
+    )
 
   @Volatile private var cachedEntries: List<DistroCatalogEntry>? = null
 
@@ -79,6 +100,14 @@ object DistroCatalog {
           listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
 
+      val mirrorsArr = obj.optJSONArray("mirrors")
+      val mirrors =
+        if (mirrorsArr != null) {
+          (0 until mirrorsArr.length()).mapNotNull { mirrorsArr.optString(it)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        } else {
+          emptyList()
+        }
+
       val archivesObj = obj.optJSONObject("archives")
       val archives = LinkedHashMap<String, DistroArchArchive>()
       if (archivesObj != null) {
@@ -92,7 +121,22 @@ object DistroCatalog {
               archJson.optString("fileName").trim().ifEmpty { inferArchiveFileName(id, abi, url) }
             val sha = archJson.optString("sha256").trim().takeIf { it.isNotEmpty() && it != "null" }
             val sizeMb = if (archJson.has("sizeMb") && !archJson.isNull("sizeMb")) archJson.optInt("sizeMb") else null
-            archives[abi] = DistroArchArchive(abi = abi, url = url, fileName = fileName, sha256 = sha, sizeMb = sizeMb)
+            val fbArr = archJson.optJSONArray("fallbackUrls")
+            val fallbacks =
+              if (fbArr != null) {
+                (0 until fbArr.length()).mapNotNull { fbArr.optString(it)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+              } else {
+                emptyList()
+              }
+            archives[abi] =
+              DistroArchArchive(
+                abi = abi,
+                url = url,
+                fileName = fileName,
+                sha256 = sha,
+                sizeMb = sizeMb,
+                fallbackUrls = fallbacks,
+              )
           }
         }
       }
@@ -111,6 +155,7 @@ object DistroCatalog {
           baseDiskMb = obj.optInt("baseDiskMb", 900),
           resolverType = obj.optString("resolverType", "static"),
           resolverParam = obj.optString("resolverParam", ""),
+          mirrors = mirrors,
           supportedArchs = supportedArchs,
           archives = archives,
         )
@@ -163,34 +208,49 @@ object DistroCatalog {
 
     val entry = findEntry(context, distroId)
     if (entry != null) {
-      // 1. Prefer explicit per-arch static entry if resolverType == "static" or arch override exists
       val staticArch = entry.archives[abi]
       if (entry.resolverType.equals("static", ignoreCase = true)) {
         if (staticArch != null) {
+          val allUrls = (listOf(staticArch.url) + staticArch.fallbackUrls).distinct()
           return ResolvedDistroArchive(
             distro = entry.toLegacyDistroOption(),
             distroId = entry.id,
             abi = abi,
-            url = staticArch.url,
+            url = allUrls.first(),
             fileName = staticArch.fileName,
             expectedSha256 = staticArch.sha256,
+            mirrorUrls = allUrls,
           )
         }
         throw IOException("No archive URL configured in distros.json for ${entry.displayName} ($abi)")
       }
 
       return when (entry.resolverType.lowercase()) {
-        "ubuntu_base" -> resolveUbuntuBase2404(client, abi, entry.id)
-        "alpine" -> resolveAlpine320(client, abi, entry.id)
+        "ubuntu_base" ->
+          resolveUbuntuBase2404(
+            client = client,
+            abi = abi,
+            distroId = entry.id,
+            mirrors = entry.mirrors.ifEmpty { UBUNTU_MIRRORS },
+          )
+        "alpine" ->
+          resolveAlpine320(
+            client = client,
+            abi = abi,
+            distroId = entry.id,
+            mirrors = entry.mirrors.ifEmpty { ALPINE_MIRRORS },
+          )
         "arch" -> {
           if (staticArch != null) {
+            val allUrls = (listOf(staticArch.url) + staticArch.fallbackUrls).distinct()
             ResolvedDistroArchive(
               distro = entry.toLegacyDistroOption(),
               distroId = entry.id,
               abi = abi,
-              url = staticArch.url,
+              url = allUrls.first(),
               fileName = staticArch.fileName,
               expectedSha256 = staticArch.sha256,
+              mirrorUrls = allUrls,
             )
           } else {
             resolveLxcRootfs(
@@ -200,6 +260,7 @@ object DistroCatalog {
               distroPath = entry.resolverParam.ifBlank { "archlinux/current" },
               abi = abi,
               filePrefix = "archlinux-current",
+              mirrors = entry.mirrors.ifEmpty { LXC_MIRRORS },
             )
           }
         }
@@ -211,16 +272,19 @@ object DistroCatalog {
             distroPath = entry.resolverParam,
             abi = abi,
             filePrefix = entry.id,
+            mirrors = entry.mirrors.ifEmpty { LXC_MIRRORS },
           )
         else -> {
           if (staticArch != null) {
+            val allUrls = (listOf(staticArch.url) + staticArch.fallbackUrls).distinct()
             ResolvedDistroArchive(
               distro = entry.toLegacyDistroOption(),
               distroId = entry.id,
               abi = abi,
-              url = staticArch.url,
+              url = allUrls.first(),
               fileName = staticArch.fileName,
               expectedSha256 = staticArch.sha256,
+              mirrorUrls = allUrls,
             )
           } else {
             throw IOException("Unsupported resolver '${entry.resolverType}' for ${entry.displayName}")
@@ -258,21 +322,23 @@ object DistroCatalog {
     customUrl: String,
     customSha256: String? = null,
   ): ResolvedDistroArchive {
-    val parsed = runCatching { URI(customUrl.trim()) }.getOrNull()
+    val trimmed = customUrl.trim()
+    val parsed = runCatching { URI(trimmed) }.getOrNull()
       ?: throw IOException("Invalid custom rootfs URL")
     val scheme = parsed.scheme?.lowercase().orEmpty()
     if (scheme != "https" && scheme != "http") {
       throw IOException("Custom rootfs URL must use https:// (or http:// for LAN mirrors)")
     }
-    val fileName = inferArchiveFileName(distroId.ifBlank { "custom" }, abi, customUrl)
+    val fileName = inferArchiveFileName(distroId.ifBlank { "custom" }, abi, trimmed)
     val cleanSha = customSha256?.trim()?.lowercase()?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
     return ResolvedDistroArchive(
       distro = DistroOption.fromId(distroId),
       distroId = distroId.ifBlank { DistroOption.CUSTOM.id },
       abi = abi,
-      url = customUrl.trim(),
+      url = trimmed,
       fileName = fileName,
       expectedSha256 = cleanSha,
+      mirrorUrls = listOf(trimmed),
     )
   }
 
@@ -294,6 +360,7 @@ object DistroCatalog {
     client: OkHttpClient,
     abi: String,
     distroId: String = DistroOption.UBUNTU.id,
+    mirrors: List<String> = UBUNTU_MIRRORS,
   ): ResolvedDistroArchive {
     val ubuntuArch =
       when (abi) {
@@ -302,26 +369,38 @@ object DistroCatalog {
         "x86_64" -> "amd64"
         else -> throw IOException("Unsupported ABI for Ubuntu Base: $abi")
       }
-    val baseUrl = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/"
-    val sumsBody = fetchText(client, "${baseUrl}SHA256SUMS")
-    val lineRegex = Regex("""^([0-9a-fA-F]{64})\s+\*?(ubuntu-base-24\.04(?:\.\d+)?-base-$ubuntuArch\.tar\.gz)$""")
-    val match =
-      sumsBody
-        .lineSequence()
-        .mapNotNull { line -> lineRegex.find(line.trim()) }
-        .lastOrNull()
-        ?: throw IOException("Could not locate Ubuntu 24.04 ($ubuntuArch) tarball in SHA256SUMS")
+    val cleanMirrors = mirrors.map { it.trimEnd('/') + "/" }.distinct().ifEmpty { UBUNTU_MIRRORS }
+    var lastErr: Throwable? = null
+    for ((idx, baseUrl) in cleanMirrors.withIndex()) {
+      try {
+        val sumsBody = fetchText(client, "${baseUrl}SHA256SUMS")
+        val lineRegex = Regex("""^([0-9a-fA-F]{64})\s+\*?(ubuntu-base-24\.04(?:\.\d+)?-base-$ubuntuArch\.tar\.gz)$""")
+        val match =
+          sumsBody
+            .lineSequence()
+            .mapNotNull { line -> lineRegex.find(line.trim()) }
+            .lastOrNull()
+            ?: throw IOException("Could not locate Ubuntu 24.04 ($ubuntuArch) tarball in SHA256SUMS")
 
-    val sha256 = match.groupValues[1].lowercase()
-    val fileName = match.groupValues[2]
-    return ResolvedDistroArchive(
-      distro = DistroOption.UBUNTU,
-      distroId = distroId,
-      abi = abi,
-      url = "$baseUrl$fileName",
-      fileName = fileName,
-      expectedSha256 = sha256,
-    )
+        val sha256 = match.groupValues[1].lowercase()
+        val fileName = match.groupValues[2]
+        val orderedMirrors =
+          (listOf(baseUrl) + cleanMirrors.filterNot { it == baseUrl }).map { "$it$fileName" }
+        return ResolvedDistroArchive(
+          distro = DistroOption.UBUNTU,
+          distroId = distroId,
+          abi = abi,
+          url = orderedMirrors.first(),
+          fileName = fileName,
+          expectedSha256 = sha256,
+          mirrorUrls = orderedMirrors,
+        )
+      } catch (t: Throwable) {
+        lastErr = t
+        AppLogger.warn("DistroCatalog", "Ubuntu mirror ${idx + 1}/${cleanMirrors.size} failed ($baseUrl): ${t.message}")
+      }
+    }
+    throw IOException("All Ubuntu mirrors failed: ${lastErr?.message}", lastErr)
   }
 
   private fun resolveDebianBookworm(
@@ -342,6 +421,7 @@ object DistroCatalog {
     client: OkHttpClient,
     abi: String,
     distroId: String = DistroOption.ALPINE.id,
+    mirrors: List<String> = ALPINE_MIRRORS,
   ): ResolvedDistroArchive {
     val alpineArch =
       when (abi) {
@@ -351,22 +431,41 @@ object DistroCatalog {
         "x86" -> "x86"
         else -> throw IOException("Unsupported ABI for Alpine Linux: $abi")
       }
-    val baseUrl = "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/$alpineArch/"
-    val yaml = fetchText(client, "${baseUrl}latest-releases.yaml")
-    val fileMatch =
-      Regex("""file:\s*(alpine-minirootfs-3\.20\.\d+-$alpineArch\.tar\.gz)""").find(yaml)
-        ?: throw IOException("Could not locate Alpine 3.20 minirootfs ($alpineArch) in latest-releases.yaml")
-    val fileName = fileMatch.groupValues[1]
-    val shaMatch =
-      Regex("""file:\s*${Regex.escape(fileName)}[\s\S]*?sha256:\s*([0-9a-fA-F]{64})""").find(yaml)
-    return ResolvedDistroArchive(
-      distro = DistroOption.ALPINE,
-      distroId = distroId,
-      abi = abi,
-      url = "$baseUrl$fileName",
-      fileName = fileName,
-      expectedSha256 = shaMatch?.groupValues?.getOrNull(1)?.lowercase(),
-    )
+    val cleanMirrors = mirrors.map { it.trimEnd('/') + "/" }.distinct().ifEmpty { ALPINE_MIRRORS }
+    val relPath = "v3.20/releases/$alpineArch/"
+    var lastErr: Throwable? = null
+
+    for ((idx, mirrorRoot) in cleanMirrors.withIndex()) {
+      val baseUrl = "$mirrorRoot$relPath"
+      try {
+        val yaml = fetchText(client, "${baseUrl}latest-releases.yaml")
+        val fileMatch =
+          Regex("""file:\s*(alpine-minirootfs-3\.20\.\d+-$alpineArch\.tar\.gz)""").find(yaml)
+            ?: throw IOException("Could not locate Alpine 3.20 minirootfs ($alpineArch) in latest-releases.yaml")
+        val fileName = fileMatch.groupValues[1]
+        val shaMatch =
+          Regex("""file:\s*${Regex.escape(fileName)}[\s\S]*?sha256:\s*([0-9a-fA-F]{64})""").find(yaml)
+        val orderedMirrors =
+          (listOf(mirrorRoot) + cleanMirrors.filterNot { it == mirrorRoot }).map { "$it$relPath$fileName" }
+        AppLogger.info(
+          "DistroCatalog",
+          "Alpine 3.20 ($alpineArch) resolved via mirror ${idx + 1}/${cleanMirrors.size}: ${orderedMirrors.first()}",
+        )
+        return ResolvedDistroArchive(
+          distro = DistroOption.ALPINE,
+          distroId = distroId,
+          abi = abi,
+          url = orderedMirrors.first(),
+          fileName = fileName,
+          expectedSha256 = shaMatch?.groupValues?.getOrNull(1)?.lowercase(),
+          mirrorUrls = orderedMirrors,
+        )
+      } catch (t: Throwable) {
+        lastErr = t
+        AppLogger.warn("DistroCatalog", "Alpine mirror ${idx + 1}/${cleanMirrors.size} failed ($mirrorRoot): ${t.message}")
+      }
+    }
+    throw IOException("All Alpine mirrors failed: ${lastErr?.message}", lastErr)
   }
 
   private fun resolveKaliCurrent(
@@ -390,6 +489,7 @@ object DistroCatalog {
     distroPath: String,
     abi: String,
     filePrefix: String,
+    mirrors: List<String> = LXC_MIRRORS,
   ): ResolvedDistroArchive {
     val lxcArch =
       when (abi) {
@@ -398,27 +498,43 @@ object DistroCatalog {
         "x86_64" -> "amd64"
         else -> throw IOException("Unsupported ABI for ${distro.displayName}: $abi")
       }
-    val indexUrl = "https://images.linuxcontainers.org/images/$distroPath/$lxcArch/default/"
-    val html = fetchText(client, indexUrl)
-    val buildDir =
-      parseLatestLxcBuildDir(html)
-        ?: throw IOException("No build directory found at $indexUrl")
-    val safeStamp = decodeBuildStamp(buildDir).replace(':', '-')
-    val buildBaseUrl = "$indexUrl$buildDir/"
-    val expectedSha =
-      runCatching {
-          val sumsBody = fetchText(client, "${buildBaseUrl}SHA256SUMS")
-          parseSha256SumsForFile(sumsBody, "rootfs.tar.xz")
-        }
-        .getOrNull()
-    return ResolvedDistroArchive(
-      distro = distro,
-      distroId = distroId,
-      abi = abi,
-      url = "${buildBaseUrl}rootfs.tar.xz",
-      fileName = "$filePrefix-$lxcArch-$safeStamp.tar.xz",
-      expectedSha256 = expectedSha,
-    )
+    val cleanMirrors = mirrors.map { it.trimEnd('/') + "/" }.distinct().ifEmpty { LXC_MIRRORS }
+    val relDir = "$distroPath/$lxcArch/default/"
+    var lastErr: Throwable? = null
+
+    for ((idx, mirrorRoot) in cleanMirrors.withIndex()) {
+      val indexUrl = "$mirrorRoot$relDir"
+      try {
+        val html = fetchText(client, indexUrl)
+        val buildDir =
+          parseLatestLxcBuildDir(html)
+            ?: throw IOException("No build directory found at $indexUrl")
+        val safeStamp = decodeBuildStamp(buildDir).replace(':', '-')
+        val buildRelPath = "$relDir$buildDir/rootfs.tar.xz"
+        val buildBaseUrl = "$indexUrl$buildDir/"
+        val expectedSha =
+          runCatching {
+              val sumsBody = fetchText(client, "${buildBaseUrl}SHA256SUMS")
+              parseSha256SumsForFile(sumsBody, "rootfs.tar.xz")
+            }
+            .getOrNull()
+        val orderedMirrors =
+          (listOf(mirrorRoot) + cleanMirrors.filterNot { it == mirrorRoot }).map { "$it$buildRelPath" }
+        return ResolvedDistroArchive(
+          distro = distro,
+          distroId = distroId,
+          abi = abi,
+          url = orderedMirrors.first(),
+          fileName = "$filePrefix-$lxcArch-$safeStamp.tar.xz",
+          expectedSha256 = expectedSha,
+          mirrorUrls = orderedMirrors,
+        )
+      } catch (t: Throwable) {
+        lastErr = t
+        AppLogger.warn("DistroCatalog", "LXC mirror ${idx + 1}/${cleanMirrors.size} failed ($indexUrl): ${t.message}")
+      }
+    }
+    throw IOException("All LXC mirrors failed for ${distro.displayName}: ${lastErr?.message}", lastErr)
   }
 
   internal fun parseLatestLxcBuildDir(html: String): String? {
@@ -464,6 +580,7 @@ object DistroCatalog {
         baseDiskMb = 1150,
         resolverType = "ubuntu_base",
         resolverParam = "24.04",
+        mirrors = UBUNTU_MIRRORS,
       ),
       DistroCatalogEntry(
         id = "debian",
@@ -477,6 +594,7 @@ object DistroCatalog {
         baseDiskMb = 890,
         resolverType = "lxc",
         resolverParam = "debian/bookworm",
+        mirrors = LXC_MIRRORS,
       ),
       DistroCatalogEntry(
         id = "kali",
@@ -490,6 +608,7 @@ object DistroCatalog {
         baseDiskMb = 1850,
         resolverType = "lxc",
         resolverParam = "kali/current",
+        mirrors = LXC_MIRRORS,
       ),
       DistroCatalogEntry(
         id = "arch",
@@ -511,6 +630,11 @@ object DistroCatalog {
                 url = "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
                 fileName = "ArchLinuxARM-aarch64-latest.tar.gz",
                 sizeMb = 390,
+                fallbackUrls =
+                  listOf(
+                    "https://eu.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+                    "https://mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+                  ),
               ),
             "armeabi-v7a" to
               DistroArchArchive(
@@ -518,6 +642,11 @@ object DistroCatalog {
                 url = "https://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-armv7-latest.tar.gz",
                 fileName = "ArchLinuxARM-armv7-latest.tar.gz",
                 sizeMb = 340,
+                fallbackUrls =
+                  listOf(
+                    "https://eu.mirror.archlinuxarm.org/os/ArchLinuxARM-armv7-latest.tar.gz",
+                    "https://mirror.archlinuxarm.org/os/ArchLinuxARM-armv7-latest.tar.gz",
+                  ),
               ),
           ),
       ),
@@ -533,6 +662,7 @@ object DistroCatalog {
         baseDiskMb = 180,
         resolverType = "alpine",
         resolverParam = "v3.20",
+        mirrors = ALPINE_MIRRORS,
       ),
       DistroCatalogEntry(
         id = "fedora",
@@ -546,6 +676,7 @@ object DistroCatalog {
         baseDiskMb = 1280,
         resolverType = "lxc",
         resolverParam = "fedora/41",
+        mirrors = LXC_MIRRORS,
         supportedArchs = listOf("arm64-v8a", "x86_64"),
       ),
       DistroCatalogEntry(
@@ -560,6 +691,7 @@ object DistroCatalog {
         baseDiskMb = 1180,
         resolverType = "lxc",
         resolverParam = "opensuse/tumbleweed",
+        mirrors = LXC_MIRRORS,
         supportedArchs = listOf("arm64-v8a", "x86_64"),
       ),
       DistroCatalogEntry(
@@ -574,6 +706,7 @@ object DistroCatalog {
         baseDiskMb = 520,
         resolverType = "lxc",
         resolverParam = "voidlinux/current",
+        mirrors = LXC_MIRRORS,
       ),
     )
 }

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -39,6 +40,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -213,6 +217,7 @@ fun DesktopScreen(
           )
 
       val missingBinaries = uiState.missingBinaries
+      val pendingPrompt = uiState.pendingInstallPrompt
       val errorMsg = uiState.errorMessage
       when {
         missingBinaries != null -> {
@@ -243,18 +248,87 @@ fun DesktopScreen(
           )
         }
 
-        uiState.isLaunching -> {
+        pendingPrompt != null -> {
           Box(
-            modifier = viewportModifier.padding(24.dp),
+            modifier = viewportModifier.verticalScroll(rememberScrollState()).padding(20.dp),
             contentAlignment = Alignment.Center,
           ) {
             CyberCard(
-              modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth().testTag("desktop_launching_card"),
+              modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().testTag("desktop_confirm_install_card"),
               cutSize = 14.dp,
               highlighted = true,
             ) {
               Column(
-                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                modifier = Modifier.fillMaxWidth().padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                Text(
+                  text = "Install ${pendingPrompt.desktopName} Desktop Packages?",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Desktop environment, TigerVNC, and noVNC are not installed yet inside ${uiState.environmentName}. Estimated download: ~${pendingPrompt.estimatedDownloadMb} MB via ${pendingPrompt.packageManager}.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                  shape = CyberCutShape(8.dp),
+                  color = MaterialTheme.colorScheme.surfaceContainerLow,
+                  border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                  modifier = Modifier.fillMaxWidth(),
+                ) {
+                  Text(
+                    text = pendingPrompt.packageCommandPreview,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(10.dp),
+                  )
+                }
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  CyberButton(
+                    onClick = { viewModel.confirmDesktopInstall() },
+                    style = CyberButtonStyle.PRIMARY,
+                    modifier = Modifier.weight(1f).testTag("desktop_confirm_install_button"),
+                  ) {
+                    Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Install & Launch")
+                  }
+                  CyberButton(
+                    onClick = onNavigateBack,
+                    style = CyberButtonStyle.OUTLINED,
+                    modifier = Modifier.weight(1f).testTag("desktop_cancel_confirm_button"),
+                  ) {
+                    Text("Cancel")
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        uiState.isLaunching -> {
+          val logListState = rememberLazyListState()
+          LaunchedEffect(uiState.installLogLines.size) {
+            if (uiState.installLogLines.isNotEmpty()) {
+              logListState.scrollToItem(uiState.installLogLines.lastIndex)
+            }
+          }
+          Box(
+            modifier = viewportModifier.padding(20.dp),
+            contentAlignment = Alignment.Center,
+          ) {
+            CyberCard(
+              modifier = Modifier.widthIn(max = 540.dp).fillMaxWidth().testTag("desktop_launching_card"),
+              cutSize = 14.dp,
+              highlighted = true,
+            ) {
+              Column(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
@@ -271,6 +345,28 @@ fun DesktopScreen(
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,
                 )
+                if (uiState.installLogLines.isNotEmpty()) {
+                  Surface(
+                    shape = CyberCutShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 260.dp).testTag("desktop_install_live_log"),
+                  ) {
+                    LazyColumn(
+                      state = logListState,
+                      modifier = Modifier.fillMaxWidth().padding(10.dp),
+                      verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                      items(uiState.installLogLines) { line ->
+                        Text(
+                          text = line,
+                          style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -278,17 +374,17 @@ fun DesktopScreen(
 
         errorMsg != null -> {
           Box(
-            modifier = viewportModifier.padding(24.dp),
+            modifier = viewportModifier.verticalScroll(rememberScrollState()).padding(20.dp),
             contentAlignment = Alignment.Center,
           ) {
             CyberCard(
-              modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth().testTag("desktop_error_card"),
+              modifier = Modifier.widthIn(max = 540.dp).fillMaxWidth().testTag("desktop_error_card"),
               cutSize = 14.dp,
               borderColor = MaterialTheme.colorScheme.error,
               accentColor = MaterialTheme.colorScheme.error,
             ) {
               Column(
-                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                modifier = Modifier.fillMaxWidth().padding(22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
               ) {
@@ -299,9 +395,12 @@ fun DesktopScreen(
                   modifier = Modifier.size(30.dp),
                 )
                 Text(
-                  text = "Desktop Launch Failed",
+                  text =
+                    if (uiState.isNetworkDnsError) "Network / DNS Problem (exit=4)"
+                    else "Desktop Launch Failed",
                   style = MaterialTheme.typography.titleMedium,
                   color = MaterialTheme.colorScheme.error,
+                  textAlign = TextAlign.Center,
                 )
                 Text(
                   text = errorMsg,
@@ -309,6 +408,21 @@ fun DesktopScreen(
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                   textAlign = TextAlign.Center,
                 )
+                if (uiState.errorDetailLog.isNotBlank()) {
+                  Surface(
+                    shape = CyberCutShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).testTag("desktop_error_detail_log"),
+                  ) {
+                    Text(
+                      text = uiState.errorDetailLog,
+                      style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.verticalScroll(rememberScrollState()).padding(10.dp),
+                    )
+                  }
+                }
                 CyberButton(
                   onClick = { viewModel.retryLaunch() },
                   style = CyberButtonStyle.TONAL,
@@ -316,7 +430,7 @@ fun DesktopScreen(
                 ) {
                   Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                   Spacer(modifier = Modifier.width(6.dp))
-                  Text(text = "Retry Launch")
+                  Text(text = "Retry")
                 }
               }
             }

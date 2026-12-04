@@ -15,6 +15,7 @@ import com.example.runtime.EnvironmentRuntimeManager
 import com.example.runtime.ProotBinaryResolver
 import com.example.runtime.ProotBinaryStatus
 import com.example.runtime.ProotCommandBuilder
+import com.example.runtime.ResilientHttp
 import com.example.runtime.RootfsInstallState
 import com.example.runtime.RootfsInstaller
 import com.example.runtime.Sanitizer
@@ -23,10 +24,12 @@ import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 
 sealed interface PtyConnectionState {
   data object Idle : PtyConnectionState
@@ -49,7 +52,10 @@ sealed interface PtyConnectionState {
 
   data class NotInstalled(val environmentName: String) : PtyConnectionState
 
-  data class Exited(val exitCode: Int) : PtyConnectionState
+  data class Exited(
+    val exitCode: Int,
+    val targetCommand: String = "/bin/sh",
+  ) : PtyConnectionState
 
   data class Error(val message: String) : PtyConnectionState
 }
@@ -69,6 +75,7 @@ class PtyTerminalBridge(context: Context) {
   @Volatile var altArmed: Boolean = false
 
   private var boundEnvId: String? = null
+  private var lastTargetCommand: String = "/bin/sh"
   private var activeSession: TerminalSession? = null
   private var attachedTerminalView: TerminalView? = null
   private var onClearModifiers: (() -> Unit)? = null
@@ -144,18 +151,25 @@ class PtyTerminalBridge(context: Context) {
 
     val spec =
       try {
-        ProotCommandBuilder.buildSpec(
-          repo = repo,
-          binaryStatus = ready,
-          env = env,
-          settings = settings,
-          preferredShell = appSettings.defaultShell,
-        )
+        withContext(Dispatchers.IO) {
+          ProotCommandBuilder.buildSpec(
+            repo = repo,
+            binaryStatus = ready,
+            env = env,
+            settings = settings,
+            preferredShell = appSettings.defaultShell,
+            cacheDir = appContext.cacheDir,
+          ).also { built ->
+            ProotCommandBuilder.logPreLaunchDiagnostics("TerminalPTY", built, ready)
+            ResilientHttp.logRuntimeDnsCheck(Sanitizer.sanitizeDnsServers(settings.dnsServers))
+          }
+        }
       } catch (t: Throwable) {
         AppLogger.error("TerminalPTY", "Failed preparing proot spec for $safeId: ${t.message}", t)
         _state.value = PtyConnectionState.Error(t.message ?: "Unable to prepare PRoot command")
         return
       }
+    lastTargetCommand = spec.resolvedShell
 
     // Verify Termux native PTY library can be loaded before creating TerminalSession.
     val jniLoad = runCatching { System.loadLibrary("termux") }
@@ -169,7 +183,7 @@ class PtyTerminalBridge(context: Context) {
     }
 
     try {
-      val sessionClient = buildSessionClient(safeId)
+      val sessionClient = buildSessionClient(safeId, spec.resolvedShell)
       val session =
         TerminalSession(
           spec.executable,
@@ -371,7 +385,7 @@ class PtyTerminalBridge(context: Context) {
       }
     }
 
-  private fun buildSessionClient(envId: String): TerminalSessionClient =
+  private fun buildSessionClient(envId: String, targetCommand: String): TerminalSessionClient =
     object : TerminalSessionClient {
       override fun onTextChanged(changedSession: TerminalSession) {
         attachedTerminalView?.onScreenUpdated()
@@ -384,9 +398,20 @@ class PtyTerminalBridge(context: Context) {
 
       override fun onSessionFinished(finishedSession: TerminalSession) {
         val exitCode = finishedSession.exitStatus
-        AppLogger.info("TerminalPTY", "PTY session finished for $envId (exitCode=$exitCode)")
+        val levelLog =
+          when (exitCode) {
+            0 -> "PTY session finished cleanly for $envId (shell=$targetCommand, exitCode=0)"
+            127 -> "PTY session failed for $envId (exitCode=127 Command not found: $targetCommand)"
+            126 -> "PTY session failed for $envId (exitCode=126 Permission denied: $targetCommand)"
+            else -> "PTY session exited abnormally for $envId (shell=$targetCommand, exitCode=$exitCode)"
+          }
+        if (exitCode == 0) {
+          AppLogger.info("TerminalPTY", levelLog)
+        } else {
+          AppLogger.error("TerminalPTY", levelLog)
+        }
         runtimeManager.unregisterTerminalSession(envId)
-        _state.value = PtyConnectionState.Exited(exitCode)
+        _state.value = PtyConnectionState.Exited(exitCode, targetCommand)
       }
 
       override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {

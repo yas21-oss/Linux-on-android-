@@ -35,6 +35,10 @@ data class SettingsUiState(
   val defaultShell: String = AppSettings.DEFAULT_SHELL,
   val showResetDialog: Boolean = false,
   val showClearLogDialog: Boolean = false,
+  val isRunningNetworkTest: Boolean = false,
+  val networkTestSuccess: Boolean? = null,
+  val networkTestSummary: String? = null,
+  val networkTestDetail: String? = null,
   val appVersion: String = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
 )
 
@@ -175,6 +179,29 @@ class SettingsViewModel(
           else -> "Cleared ${freedBytes / 1024L} KB of cached rootfs archives"
         }
       _toastMessages.tryEmit(label)
+    }
+  }
+
+  fun runNetworkTest() {
+    if (_uiState.value.isRunningNetworkTest) return
+    _uiState.update {
+      it.copy(
+        isRunningNetworkTest = true,
+        networkTestSuccess = null,
+        networkTestSummary = "Resolving dl-cdn.alpinelinux.org & testing HTTPS fetch...",
+        networkTestDetail = null,
+      )
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      val result = com.example.runtime.ResilientHttp.runNetworkDiagnosticTest()
+      _uiState.update {
+        it.copy(
+          isRunningNetworkTest = false,
+          networkTestSuccess = result.success,
+          networkTestSummary = result.summary,
+          networkTestDetail = result.detail,
+        )
+      }
     }
   }
 

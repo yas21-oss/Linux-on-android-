@@ -2,6 +2,7 @@ package com.example.runtime
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.system.Os
 import com.example.data.EnvironmentInstallStore
 import com.example.data.EnvironmentRepository
@@ -20,9 +21,10 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
+import kotlin.math.max
 import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -97,19 +99,12 @@ class RootfsInstaller private constructor(context: Context) {
   private val installStore = EnvironmentInstallStore.getInstance(appContext)
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-  private val okHttpClient =
-    OkHttpClient.Builder()
-      .connectTimeout(30, TimeUnit.SECONDS)
-      .readTimeout(90, TimeUnit.SECONDS)
-      .writeTimeout(60, TimeUnit.SECONDS)
-      .pingInterval(20, TimeUnit.SECONDS)
-      .retryOnConnectionFailure(true)
-      .followRedirects(true)
-      .followSslRedirects(true)
-      .build()
+  private val okHttpClient: OkHttpClient
+    get() = ResilientHttp.client
 
   private val activeJobs = ConcurrentHashMap<String, Job>()
   private val activeCalls = ConcurrentHashMap<String, Call>()
+  private val cancellingIds = ConcurrentHashMap.newKeySet<String>()
 
   private val _installStates = MutableStateFlow<Map<String, RootfsInstallState>>(emptyMap())
   val installStates: StateFlow<Map<String, RootfsInstallState>> = _installStates.asStateFlow()
@@ -155,6 +150,7 @@ class RootfsInstaller private constructor(context: Context) {
     customSha256Override: String? = null,
   ) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+    cancellingIds.remove(safeId)
     val repo = EnvironmentRepository.get()
     val env = repo.get(safeId) ?: return
     val urlToUse = customUrlOverride?.trim().takeIf { !it.isNullOrBlank() } ?: env.customRootfsUrl
@@ -189,6 +185,7 @@ class RootfsInstaller private constructor(context: Context) {
 
   fun startLocalTarballInstall(environmentId: String, sourceUri: Uri) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+    cancellingIds.remove(safeId)
     val repo = EnvironmentRepository.get()
     val env = repo.get(safeId) ?: return
     AppLogger.info("RootfsInstaller", "Enqueuing local tarball import for $safeId ($sourceUri)")
@@ -257,6 +254,7 @@ class RootfsInstaller private constructor(context: Context) {
   ) =
     withContext(Dispatchers.IO) {
       val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+      cancellingIds.remove(safeId)
       val repo = EnvironmentRepository.get()
       val env = repo.get(safeId) ?: return@withContext
       val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
@@ -336,6 +334,8 @@ class RootfsInstaller private constructor(context: Context) {
             environmentId = safeId,
             url = resolved.url,
             targetFile = cachedFile,
+            urls = resolved.mirrorUrls,
+            maxAttempts = max(6, resolved.mirrorUrls.size * 2),
             registerCall = { call -> activeCalls[safeId] = call },
             clearCall = { activeCalls.remove(safeId) },
             onProgress = { downloaded, total, attempt, maxAttempts, detailNote ->
@@ -512,6 +512,7 @@ class RootfsInstaller private constructor(context: Context) {
   ) =
     withContext(Dispatchers.IO) {
       val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+      cancellingIds.remove(safeId)
       val repo = EnvironmentRepository.get()
       val env = repo.get(safeId) ?: return@withContext
       val settings = repo.getSettings(safeId) ?: EnvironmentSettings(name = env.name)
@@ -620,26 +621,44 @@ class RootfsInstaller private constructor(context: Context) {
       }
     }
 
-  fun cancelInstall(environmentId: String) {
+  fun cancelInstall(environmentId: String, notifyService: Boolean = true) {
     val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
+    val repo = EnvironmentRepository.get()
+    val env = repo.get(safeId)
+    val hasActiveState =
+      activeCalls.containsKey(safeId) ||
+        activeJobs.containsKey(safeId) ||
+        _installStates.value.containsKey(safeId) ||
+        (env != null && !env.isReady && env.installStatus != EnvironmentInstallStatus.NOT_INSTALLED)
+
+    // Strict idempotency guard: break recursive service/state-flow cancellation loops.
+    if (!hasActiveState || !cancellingIds.add(safeId)) {
+      return
+    }
+
     AppLogger.info("RootfsInstaller", "User cancelled install for $safeId")
     activeCalls.remove(safeId)?.cancel()
     activeJobs.remove(safeId)?.cancel()
     clearState(safeId)
     scope.launch {
-      val record = installStore.getRecord(safeId)
-      if (record?.pendingFileName?.isNotBlank() == true) {
-        File(cacheRoot, "${record.pendingFileName}.part").delete()
-      }
-      installStore.removeRecord(safeId)
-      val repo = EnvironmentRepository.get()
-      val env = repo.get(safeId)
-      if (env != null && !env.isReady) {
-        cleanupPartialRootfs(repo.rootfsDir(safeId))
-        repo.updateInstallStatus(safeId, EnvironmentInstallStatus.NOT_INSTALLED)
+      try {
+        val record = installStore.getRecord(safeId)
+        if (record?.pendingFileName?.isNotBlank() == true) {
+          File(cacheRoot, "${record.pendingFileName}.part").delete()
+        }
+        installStore.removeRecord(safeId)
+        val latestEnv = repo.get(safeId)
+        if (latestEnv != null && !latestEnv.isReady) {
+          cleanupPartialRootfs(repo.rootfsDir(safeId))
+          repo.updateInstallStatus(safeId, EnvironmentInstallStatus.NOT_INSTALLED)
+        }
+      } finally {
+        cancellingIds.remove(safeId)
       }
     }
-    RootfsInstallService.cancelInstall(appContext, safeId)
+    if (notifyService) {
+      RootfsInstallService.cancelInstall(appContext, safeId)
+    }
   }
 
   /** Pauses active network calls on FGS timeout without wiping `.part` files or install records. */
@@ -671,11 +690,21 @@ class RootfsInstaller private constructor(context: Context) {
     settings: EnvironmentSettings,
   ) {
     val hasShell =
-      listOf("/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash", "/bin/busybox").any { path ->
-        File(rootfsDir, path.trimStart('/')).exists()
+      listOf(
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/zsh",
+        "/usr/bin/zsh",
+        "/bin/sh",
+        "/usr/bin/sh",
+        "/bin/ash",
+        "/bin/busybox",
+        "/usr/bin/busybox",
+      ).any { path ->
+        File(rootfsDir, path.trimStart('/')).isSymbolicLinkOrExists()
       }
     if (!hasShell) {
-      throw IOException("Extracted archive does not appear to contain a valid Linux rootfs (/bin/sh missing)")
+      throw IOException("Extracted archive does not appear to contain a valid Linux rootfs (no shell binary found)")
     }
 
     val safeUser = Sanitizer.sanitizeUnixUsername(username)
@@ -684,7 +713,13 @@ class RootfsInstaller private constructor(context: Context) {
 
     val etcDir = Sanitizer.resolveSafeChild(rootfsDir, "etc").apply { mkdirs() }
     val resolvFile = Sanitizer.resolveSafeChild(rootfsDir, "etc/resolv.conf")
-    if (resolvFile.isSymbolicLinkOrExists()) resolvFile.delete()
+    if (resolvFile.isSymbolicLinkOrExists()) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        runCatching { Files.deleteIfExists(resolvFile.toPath()) }
+      }
+      runCatching { Os.remove(resolvFile.absolutePath) }
+      resolvFile.delete()
+    }
     resolvFile.writeText(dnsList.joinToString("\n", postfix = "\n") { "nameserver $it" })
 
     val hostnameFile = Sanitizer.resolveSafeChild(rootfsDir, "etc/hostname")
@@ -741,7 +776,10 @@ class RootfsInstaller private constructor(context: Context) {
     }
 
   private fun File.isSymbolicLinkOrExists(): Boolean =
-    exists() || runCatching { Os.lstat(absolutePath) != null }.getOrDefault(false)
+    exists() ||
+      (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+        runCatching { Files.isSymbolicLink(toPath()) }.getOrDefault(false)) ||
+      !runCatching { Os.readlink(absolutePath) }.getOrNull().isNullOrEmpty()
 
   companion object {
     @Volatile private var instance: RootfsInstaller? = null
@@ -756,8 +794,8 @@ class RootfsInstaller private constructor(context: Context) {
 
     /**
      * Resumable HTTPS downloader with HTTP `Range: bytes=<offset>-` support, `.part` file
-     * preservation across `SocketException`/`IOException`, exponential backoff retry, and
-     * milestone logging.
+     * preservation across `SocketException`/`IOException`, exponential backoff retry,
+     * multi-mirror failover after 2 failed attempts on a mirror, and milestone logging.
      */
     suspend fun downloadFileResumable(
       client: OkHttpClient,
@@ -770,32 +808,38 @@ class RootfsInstaller private constructor(context: Context) {
       registerCall: (Call) -> Unit = {},
       clearCall: () -> Unit = {},
       onProgress: (downloadedBytes: Long, totalBytes: Long, attempt: Int, maxAttempts: Int, note: String) -> Unit = { _, _, _, _, _ -> },
+      urls: List<String> = listOf(url),
     ) {
       targetFile.parentFile?.mkdirs()
       val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+      val mirrorList = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { listOf(url) }
+      val effectiveMaxAttempts = max(maxAttempts, mirrorList.size * 2)
+      var mirrorIndex = 0
+      var failuresOnCurrentMirror = 0
       var lastMilestonePct = -1
       var attempt = 0
       var backoffMs = initialBackoffMs
 
-      while (attempt < maxAttempts) {
+      while (attempt < effectiveMaxAttempts) {
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         attempt++
+        val activeUrl = mirrorList[mirrorIndex]
         val existingBytes = if (partFile.exists()) partFile.length() else 0L
         if (existingBytes > 0L) {
           AppLogger.info(
             "RootfsInstaller",
-            "Resuming download for $environmentId at byte offset $existingBytes (attempt $attempt/$maxAttempts)",
+            "Resuming download for $environmentId at byte offset $existingBytes from mirror ${mirrorIndex + 1}/${mirrorList.size} ($activeUrl, attempt $attempt/$effectiveMaxAttempts)",
           )
         } else {
           AppLogger.info(
             "RootfsInstaller",
-            "Starting fresh download for $environmentId from $url (attempt $attempt/$maxAttempts)",
+            "Starting fresh download for $environmentId from mirror ${mirrorIndex + 1}/${mirrorList.size} ($activeUrl, attempt $attempt/$effectiveMaxAttempts)",
           )
         }
 
         val reqBuilder =
           Request.Builder()
-            .url(url)
+            .url(activeUrl)
             .header("User-Agent", "YAS-Android/1.0")
             .header("Accept-Encoding", "identity")
         if (existingBytes > 0L) {
@@ -826,10 +870,10 @@ class RootfsInstaller private constructor(context: Context) {
             }
 
             if (code == 408 || code == 429 || code in 500..599) {
-              throw RetryableDownloadException("Transient HTTP $code from $url")
+              throw RetryableDownloadException("Transient HTTP $code from $activeUrl")
             }
             if (!response.isSuccessful) {
-              throw PermanentDownloadException("HTTP $code downloading rootfs from $url")
+              throw RetryableHttpStatusException(code, "HTTP $code downloading rootfs from $activeUrl")
             }
 
             val body = response.body ?: throw RetryableDownloadException("Empty download response")
@@ -849,7 +893,7 @@ class RootfsInstaller private constructor(context: Context) {
               downloaded,
               totalBytes,
               attempt,
-              maxAttempts,
+              effectiveMaxAttempts,
               if (isPartial) "Resumed at ${downloaded / (1024 * 1024)} MB" else "Downloading rootfs archive",
             )
 
@@ -886,13 +930,13 @@ class RootfsInstaller private constructor(context: Context) {
                   val now = System.currentTimeMillis()
                   if (now - lastUiUpdateMs >= 180L) {
                     lastUiUpdateMs = now
-                    onProgress(downloaded, totalBytes, attempt, maxAttempts, "")
+                    onProgress(downloaded, totalBytes, attempt, effectiveMaxAttempts, "")
                   }
                 }
               }
             }
 
-            onProgress(downloaded, totalBytes, attempt, maxAttempts, "Download complete")
+            onProgress(downloaded, totalBytes, attempt, effectiveMaxAttempts, "Download complete")
             finalizePartFile(partFile, targetFile)
             completed = true
           }
@@ -904,20 +948,31 @@ class RootfsInstaller private constructor(context: Context) {
         } catch (ce: CancellationException) {
           clearCall()
           throw ce
-        } catch (perm: PermanentDownloadException) {
-          clearCall()
-          throw perm
         } catch (t: Throwable) {
           clearCall()
+          failuresOnCurrentMirror++
+          val hasNextMirror = mirrorIndex + 1 < mirrorList.size
           val retryable =
             t is RetryableDownloadException ||
+              t is RetryableHttpStatusException ||
               t is SocketException ||
               t is SocketTimeoutException ||
               t is InterruptedIOException ||
               t is EOFException ||
-              t is IOException
+              t is IOException ||
+              hasNextMirror
 
-          if (!retryable || attempt >= maxAttempts) {
+          if (failuresOnCurrentMirror >= 2 && hasNextMirror) {
+            mirrorIndex++
+            failuresOnCurrentMirror = 0
+            backoffMs = initialBackoffMs
+            AppLogger.warn(
+              "RootfsInstaller",
+              "Switching to fallback mirror ${mirrorIndex + 1}/${mirrorList.size} (${mirrorList[mirrorIndex]}) for $environmentId after 2 failed attempts (${t.message})",
+            )
+          }
+
+          if (!retryable || attempt >= effectiveMaxAttempts) {
             AppLogger.error(
               "RootfsInstaller",
               "Download aborted for $environmentId after $attempt attempts (preserved .part=${partFile.length()} B): ${t.message}",
@@ -929,14 +984,14 @@ class RootfsInstaller private constructor(context: Context) {
           val preservedBytes = if (partFile.exists()) partFile.length() else 0L
           AppLogger.warn(
             "RootfsInstaller",
-            "Network interruption [${t.javaClass.simpleName}] for $environmentId on attempt $attempt/$maxAttempts: ${t.message}. Preserved $preservedBytes B in .part; retrying in ${backoffMs}ms",
+            "Network interruption [${t.javaClass.simpleName}] for $environmentId on attempt $attempt/$effectiveMaxAttempts: ${t.message}. Preserved $preservedBytes B in .part; retrying in ${backoffMs}ms",
           )
           onProgress(
             preservedBytes,
             -1L,
             attempt,
-            maxAttempts,
-            "Connection dropped; resuming in ${backoffMs / 1000}s (attempt $attempt/$maxAttempts)",
+            effectiveMaxAttempts,
+            "Retrying on mirror ${mirrorIndex + 1}/${mirrorList.size} in ${backoffMs / 1000}s (attempt $attempt/$effectiveMaxAttempts)",
           )
           delay(backoffMs)
           backoffMs = min(backoffMs * 2L, maxBackoffMs)
@@ -1138,5 +1193,5 @@ class RootfsInstaller private constructor(context: Context) {
   }
 
   private class RetryableDownloadException(message: String) : IOException(message)
-  private class PermanentDownloadException(message: String) : IOException(message)
+  private class RetryableHttpStatusException(val statusCode: Int, message: String) : IOException(message)
 }

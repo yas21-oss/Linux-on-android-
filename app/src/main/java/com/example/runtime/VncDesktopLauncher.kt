@@ -1,6 +1,7 @@
 package com.example.runtime
 
 import android.content.Context
+import android.os.Build
 import com.example.data.EnvironmentRepository
 import com.example.logging.AppLogger
 import com.example.model.DesktopOption
@@ -25,6 +26,13 @@ sealed interface DesktopLaunchResult {
     val desktopName: String,
   ) : DesktopLaunchResult
 
+  data class PackagesMissing(
+    val desktopName: String,
+    val packageManager: String,
+    val estimatedDownloadMb: Int,
+    val packageCommandPreview: String,
+  ) : DesktopLaunchResult
+
   data class MissingBinaries(val status: ProotBinaryStatus.Missing) : DesktopLaunchResult
 
   data class NotReady(
@@ -32,8 +40,26 @@ sealed interface DesktopLaunchResult {
     val installState: RootfsInstallState?,
   ) : DesktopLaunchResult
 
-  data class Error(val message: String) : DesktopLaunchResult
+  data class Error(
+    val message: String,
+    val isNetworkDnsError: Boolean = false,
+    val detailLog: String = "",
+  ) : DesktopLaunchResult
 }
+
+private data class DesktopPackagePlan(
+  val managerName: String,
+  val previewCommand: String,
+  val script: String,
+)
+
+private data class DesktopInstallOutcome(
+  val success: Boolean,
+  val exitCode: Int,
+  val isNetworkDnsError: Boolean,
+  val errorMessage: String,
+  val fullLog: String,
+)
 
 class VncDesktopLauncher(private val context: Context) {
   private val appContext = context.applicationContext
@@ -41,7 +67,9 @@ class VncDesktopLauncher(private val context: Context) {
 
   suspend fun launchDesktop(
     environmentId: String,
-    onProgress: (String) -> Unit,
+    confirmInstall: Boolean = false,
+    onProgress: (String) -> Unit = {},
+    onLogLine: (String) -> Unit = {},
   ): DesktopLaunchResult =
     withContext(Dispatchers.IO) {
       val safeId = Sanitizer.sanitizeEnvironmentId(environmentId)
@@ -78,8 +106,7 @@ class VncDesktopLauncher(private val context: Context) {
       val novncUrl =
         "http://127.0.0.1:$novncPort/vnc.html?autoconnect=true&resize=scale&host=127.0.0.1&port=$novncPort"
 
-      // Reuse already running session if noVNC port responds
-      if (isLoopbackPortOpen(novncPort)) {
+      if (isLoopbackPortOpen(vncPort) && isLoopbackPortOpen(novncPort)) {
         runtimeManager.registerDesktopRunning(safeId)
         return@withContext DesktopLaunchResult.Ready(
           novncUrl = novncUrl,
@@ -91,18 +118,62 @@ class VncDesktopLauncher(private val context: Context) {
       }
 
       val rootfs = repo.rootfsDir(safeId)
-      val needsInstall = !areDesktopPackagesInstalled(rootfs, effectiveDesktop)
-      if (needsInstall) {
-        onProgress("Provisioning ${effectiveDesktop.displayName}, TigerVNC, and noVNC...")
+      val plan = buildPackagePlan(rootfs, effectiveDesktop)
+
+      if (!areDesktopPackagesInstalled(rootfs, effectiveDesktop)) {
+        if (!confirmInstall) {
+          val preview =
+            plan?.previewCommand
+              ?: "Install ${effectiveDesktop.displayName}, TigerVNC, noVNC, and websockify"
+          return@withContext DesktopLaunchResult.PackagesMissing(
+            desktopName = effectiveDesktop.displayName,
+            packageManager = plan?.managerName ?: "package manager",
+            estimatedDownloadMb = effectiveDesktop.extraDownloadMb,
+            packageCommandPreview = preview,
+          )
+        }
+
+        if (plan == null) {
+          return@withContext DesktopLaunchResult.Error(
+            "Could not detect a supported package manager (apt-get, pacman, apk, dnf, zypper, xbps) inside ${env.name}."
+          )
+        }
+
+        onProgress("Updating package index & installing ${effectiveDesktop.displayName}...")
         val installOutcome =
-          installDesktopPackages(repo, ready, env, settings, effectiveDesktop, onProgress)
-        if (installOutcome != null) {
-          return@withContext DesktopLaunchResult.Error(installOutcome)
+          installDesktopPackagesWithRetries(
+            repo = repo,
+            ready = ready,
+            env = env,
+            settings = settings,
+            plan = plan,
+            onProgress = onProgress,
+            onLogLine = onLogLine,
+          )
+        if (!installOutcome.success) {
+          return@withContext DesktopLaunchResult.Error(
+            message = installOutcome.errorMessage,
+            isNetworkDnsError = installOutcome.isNetworkDnsError,
+            detailLog = installOutcome.fullLog,
+          )
         }
       }
 
-      onProgress("Starting TigerVNC (:$displayNum) and noVNC on 127.0.0.1:$novncPort...")
-      val spawnError =
+      if (!hasVncServerBinary(rootfs) || !hasWebsockifyBinary(rootfs)) {
+        val missingMsg =
+          buildString {
+            append("Required VNC components are still missing inside ${env.name}: ")
+            val missing = ArrayList<String>()
+            if (!hasVncServerBinary(rootfs)) missing.add("Xtigervnc/Xvnc")
+            if (!hasWebsockifyBinary(rootfs)) missing.add("websockify")
+            if (!hasNovncWebAssets(rootfs)) missing.add("noVNC web files")
+            append(missing.joinToString(", "))
+          }
+        return@withContext DesktopLaunchResult.Error(message = missingMsg)
+      }
+
+      onProgress("Starting TigerVNC (:$displayNum on port $vncPort) & noVNC (port $novncPort)...")
+      val spawnResult =
         startVncAndNovncProcesses(
           repo = repo,
           ready = ready,
@@ -114,30 +185,50 @@ class VncDesktopLauncher(private val context: Context) {
           novncPort = novncPort,
           geometry = geometry,
         )
-      if (spawnError != null) {
-        return@withContext DesktopLaunchResult.Error(spawnError)
+      if (spawnResult.errorMessage != null) {
+        return@withContext DesktopLaunchResult.Error(
+          message = spawnResult.errorMessage,
+          detailLog = collectVncLogs(repo.rootfsDir(safeId).parentFile?.let { File(it, "tmp") }, displayNum),
+        )
       }
 
-      var readySocket = false
-      repeat(24) {
-        if (isLoopbackPortOpen(novncPort)) {
-          readySocket = true
+      val tmpDir = repo.rootfsDir(safeId).parentFile?.let { File(it, "tmp") }
+      var vncOpen = false
+      var novncOpen = false
+      repeat(30) { step ->
+        vncOpen = isLoopbackPortOpen(vncPort)
+        novncOpen = isLoopbackPortOpen(novncPort)
+        if (vncOpen && novncOpen) {
+          return@repeat
+        }
+        val alive = spawnResult.process?.isProcessAlive() ?: true
+        if (!alive && step >= 2) {
           return@repeat
         }
         delay(500L)
       }
 
-      if (!readySocket) {
+      if (!vncOpen || !novncOpen) {
+        val exitInfo =
+          spawnResult.process?.let { proc ->
+            if (!proc.isProcessAlive()) " (process exited with code ${runCatching { proc.exitValue() }.getOrDefault(-1)})"
+            else " (timed out after 15s)"
+          }.orEmpty()
+        val combinedLogs = collectVncLogs(tmpDir, displayNum)
         stopDesktop(safeId)
+        val diagSummary =
+          "VNC/noVNC failed to listen on 127.0.0.1:$vncPort (open=$vncOpen) / 127.0.0.1:$novncPort (open=$novncOpen)$exitInfo."
+        AppLogger.error("Desktop", "$diagSummary\n$combinedLogs")
         return@withContext DesktopLaunchResult.Error(
-          "noVNC/websockify did not start listening on 127.0.0.1:$novncPort within 12 seconds. Check Diagnostic Log for Xvnc/websockify errors."
+          message = diagSummary,
+          detailLog = combinedLogs,
         )
       }
 
       runtimeManager.registerDesktopRunning(safeId)
       AppLogger.info(
         "Desktop",
-        "${effectiveDesktop.displayName}/noVNC active for $safeId at 127.0.0.1:$novncPort ($geometry)",
+        "${effectiveDesktop.displayName}/noVNC active for $safeId at 127.0.0.1:$novncPort (VNC :$vncPort, $geometry)",
       )
       DesktopLaunchResult.Ready(
         novncUrl = novncUrl,
@@ -155,135 +246,212 @@ class VncDesktopLauncher(private val context: Context) {
     AppLogger.info("Desktop", "Stopped VNC/noVNC processes for $safeId")
   }
 
+  private fun hasVncServerBinary(rootfs: File): Boolean =
+    listOf("usr/bin/Xtigervnc", "usr/bin/Xvnc", "usr/bin/vncserver").any {
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
+    }
+
+  private fun hasWebsockifyBinary(rootfs: File): Boolean =
+    listOf("usr/bin/websockify", "usr/local/bin/websockify").any {
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
+    }
+
+  private fun hasNovncWebAssets(rootfs: File): Boolean =
+    listOf(
+      "usr/share/novnc/vnc.html",
+      "usr/share/novnc/vnc_lite.html",
+      "usr/share/webapps/novnc/vnc.html",
+    ).any { ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it") }
+
   private fun areDesktopPackagesInstalled(rootfs: File, desktop: DesktopOption): Boolean {
-    val hasXvnc =
-      listOf("usr/bin/Xtigervnc", "usr/bin/Xvnc", "usr/bin/vncserver").any {
-        File(rootfs, it).exists()
-      }
     val hasDe =
       when (desktop) {
         DesktopOption.LXDE ->
           listOf("usr/bin/startlxde", "usr/bin/lxsession", "usr/bin/openbox").any {
-            File(rootfs, it).exists()
+            ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
           }
         DesktopOption.XFCE,
         DesktopOption.NONE ->
           listOf("usr/bin/xfce4-session", "usr/bin/startxfce4").any {
-            File(rootfs, it).exists()
+            ProotCommandBuilder.guestBinaryPresent(rootfs, "/$it")
           }
       }
-    val hasWebsockify =
-      listOf("usr/bin/websockify", "usr/local/bin/websockify").any {
-        File(rootfs, it).exists()
-      }
-    val hasNovnc =
-      listOf(
-        "usr/share/novnc/vnc.html",
-        "usr/share/novnc/vnc_lite.html",
-        "usr/share/webapps/novnc/vnc.html",
-      ).any { File(rootfs, it).exists() }
-    return hasXvnc && hasDe && hasWebsockify && hasNovnc
+    return hasVncServerBinary(rootfs) && hasDe && hasWebsockifyBinary(rootfs) && hasNovncWebAssets(rootfs)
   }
 
-  private fun installDesktopPackages(
+  private fun buildPackagePlan(rootfs: File, desktop: DesktopOption): DesktopPackagePlan? {
+    val isLxde = desktop == DesktopOption.LXDE
+    return when {
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/apt-get") -> {
+        val dePkgs = if (isLxde) "lxde-core lxterminal openbox" else "xfce4 xfce4-terminal"
+        val cmd = "apt-get update && apt-get install -y --no-install-recommends $dePkgs dbus-x11 tigervnc-standalone-server novnc websockify"
+        DesktopPackagePlan(
+          managerName = "apt-get",
+          previewCommand = cmd,
+          script = "export DEBIAN_FRONTEND=noninteractive\n$cmd",
+        )
+      }
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/pacman") -> {
+        val dePkgs = if (isLxde) "lxde lxterminal" else "xfce4 xfce4-terminal"
+        val cmd = "pacman -Sy --noconfirm $dePkgs tigervnc novnc python-websockify dbus"
+        DesktopPackagePlan(managerName = "pacman", previewCommand = cmd, script = cmd)
+      }
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/sbin/apk") ||
+        ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/apk") -> {
+        val dePkgs = if (isLxde) "lxpanel pcmanfm openbox lxterminal" else "xfce4 xfce4-terminal"
+        val cmd = "apk update && apk add --no-cache $dePkgs dbus tigervnc novnc py3-websockify"
+        val script =
+          """
+          if [ -f /etc/apk/repositories ]; then
+            sed -i '/community/s/^#//' /etc/apk/repositories 2>/dev/null || true
+          fi
+          apk update || exit $?
+          apk add --no-cache $dePkgs dbus tigervnc novnc && (apk add --no-cache py3-websockify || apk add --no-cache websockify)
+          """.trimIndent()
+        DesktopPackagePlan(managerName = "apk", previewCommand = cmd, script = script)
+      }
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/dnf") -> {
+        val dePkgs = if (isLxde) "lxde-common lxpanel lxsession lxterminal" else "xfce4-session xfce4-panel xfwm4 xfce4-terminal"
+        val cmd = "dnf install -y $dePkgs tigervnc-server novnc python3-websockify dbus-x11"
+        DesktopPackagePlan(managerName = "dnf", previewCommand = cmd, script = cmd)
+      }
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/zypper") -> {
+        val dePkgs = if (isLxde) "lxde-common lxpanel lxsession lxterminal" else "xfce4-session xfce4-panel xfwm4 xfce4-terminal"
+        val cmd = "zypper --non-interactive install $dePkgs tigervnc novnc python3-websockify dbus-1-x11"
+        DesktopPackagePlan(managerName = "zypper", previewCommand = cmd, script = cmd)
+      }
+      ProotCommandBuilder.guestBinaryPresent(rootfs, "/usr/bin/xbps-install") -> {
+        val dePkgs = if (isLxde) "lxde lxterminal" else "xfce4 xfce4-terminal"
+        val cmd = "xbps-install -Syu && xbps-install -y $dePkgs tigervnc novnc websockify dbus"
+        DesktopPackagePlan(managerName = "xbps", previewCommand = cmd, script = cmd)
+      }
+      else -> null
+    }
+  }
+
+  private suspend fun installDesktopPackagesWithRetries(
     repo: EnvironmentRepository,
     ready: ProotBinaryStatus.Ready,
     env: LinuxEnvironment,
     settings: EnvironmentSettings,
-    desktop: DesktopOption,
+    plan: DesktopPackagePlan,
     onProgress: (String) -> Unit,
-  ): String? {
+    onLogLine: (String) -> Unit,
+  ): DesktopInstallOutcome {
     val rootfs = repo.rootfsDir(env.id)
-    val isLxde = desktop == DesktopOption.LXDE
+    val logBuffer = StringBuilder()
+    var lastExitCode = -1
+    var lastErrorMsg = "Desktop package installation failed"
+    val maxAttempts = 3
 
-    val script =
-      when {
-        File(rootfs, "usr/bin/apt-get").exists() -> {
-          val dePkgs = if (isLxde) "lxde-core lxterminal openbox" else "xfce4 xfce4-terminal"
-          """
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update && apt-get install -y --no-install-recommends \
-            $dePkgs dbus-x11 tigervnc-standalone-server novnc websockify
-          """.trimIndent()
-        }
-        File(rootfs, "usr/bin/pacman").exists() -> {
-          val dePkgs = if (isLxde) "lxde lxterminal" else "xfce4 xfce4-terminal"
-          """
-          pacman -Sy --noconfirm $dePkgs tigervnc novnc python-websockify dbus
-          """.trimIndent()
-        }
-        File(rootfs, "sbin/apk").exists() -> {
-          val dePkgs = if (isLxde) "lxpanel pcmanfm openbox lxterminal" else "xfce4 xfce4-terminal"
-          """
-          apk update && apk add --no-cache $dePkgs dbus tigervnc novnc websockify
-          """.trimIndent()
-        }
-        File(rootfs, "usr/bin/dnf").exists() -> {
-          val dePkgs = if (isLxde) "lxde-common lxpanel lxsession lxterminal" else "xfce4-session xfce4-panel xfwm4 xfce4-terminal"
-          """
-          dnf install -y $dePkgs tigervnc-server novnc python3-websockify dbus-x11
-          """.trimIndent()
-        }
-        File(rootfs, "usr/bin/zypper").exists() -> {
-          val dePkgs = if (isLxde) "lxde-common lxpanel lxsession lxterminal" else "xfce4-session xfce4-panel xfwm4 xfce4-terminal"
-          """
-          zypper --non-interactive install $dePkgs tigervnc novnc python3-websockify dbus-1-x11
-          """.trimIndent()
-        }
-        File(rootfs, "usr/bin/xbps-install").exists() -> {
-          val dePkgs = if (isLxde) "lxde lxterminal" else "xfce4 xfce4-terminal"
-          """
-          xbps-install -Syu && xbps-install -y $dePkgs tigervnc novnc websockify dbus
-          """.trimIndent()
-        }
-        else -> {
-          return "Could not detect a supported package manager (apt-get, pacman, apk, dnf, zypper, xbps) inside ${env.name}."
-        }
-      }
+    for (attempt in 1..maxAttempts) {
+      val banner = "=== [${plan.managerName}] Attempt $attempt/$maxAttempts ==="
+      onLogLine(banner)
+      onProgress("${plan.managerName} (attempt $attempt/$maxAttempts)...")
+      AppLogger.info("Desktop", banner)
+      logBuffer.appendLine(banner)
 
-    val spec =
-      ProotCommandBuilder.buildSpec(
-        repo = repo,
-        binaryStatus = ready,
-        env = env,
-        settings = settings,
-        preferredShell = "/bin/sh",
-        guestCommand = listOf("/bin/sh", "-c", script),
-      )
+      val spec =
+        ProotCommandBuilder.buildSpec(
+          repo = repo,
+          binaryStatus = ready,
+          env = env,
+          settings = settings,
+          preferredShell = "/bin/sh",
+          guestCommand = ProotCommandBuilder.buildShellScriptCommand(rootfs, plan.script),
+          cacheDir = appContext.cacheDir,
+        )
+      ProotCommandBuilder.logPreLaunchDiagnostics("DesktopInstall", spec, ready)
+      ResilientHttp.logRuntimeDnsCheck(Sanitizer.sanitizeDnsServers(settings.dnsServers))
 
-    val pb = ProcessBuilder(spec.argv)
-    pb.directory(spec.workingDir)
-    pb.redirectErrorStream(true)
-    pb.environment().putAll(spec.envMap)
+      val pb = ProcessBuilder(spec.argv)
+      pb.directory(spec.workingDir)
+      pb.redirectErrorStream(true)
+      pb.environment().putAll(spec.envMap)
 
-    return try {
-      val proc = pb.start()
-      val tailLines = ArrayDeque<String>(20)
-      proc.inputStream.bufferedReader().useLines { lines ->
-        lines.forEach { line ->
-          if (tailLines.size >= 20) tailLines.removeFirst()
-          tailLines.addLast(line)
-          val trimmed = line.trim()
-          if (trimmed.isNotEmpty()) {
-            onProgress(trimmed.take(72))
+      try {
+        val proc = pb.start()
+        proc.inputStream.bufferedReader().useLines { lines ->
+          lines.forEach { rawLine ->
+            logBuffer.appendLine(rawLine)
+            onLogLine(rawLine)
+            AppLogger.info("DesktopPkg", rawLine)
+            val trimmed = rawLine.trim()
+            if (trimmed.isNotEmpty()) {
+              onProgress(trimmed.take(72))
+            }
           }
         }
+        val finished =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            proc.waitFor(10, TimeUnit.MINUTES)
+          } else {
+            runCatching {
+              proc.waitFor()
+              true
+            }.getOrDefault(false)
+          }
+        lastExitCode = if (finished) proc.exitValue() else -1
+        AppLogger.info("Desktop", "${plan.managerName} attempt $attempt/$maxAttempts finished with exitCode=$lastExitCode")
+        if (finished && lastExitCode == 0) {
+          return DesktopInstallOutcome(
+            success = true,
+            exitCode = 0,
+            isNetworkDnsError = false,
+            errorMessage = "",
+            fullLog = logBuffer.toString(),
+          )
+        }
+        if (!finished) {
+          proc.destroyProcessForcibly()
+          lastErrorMsg = "Timed out waiting for ${plan.managerName} (attempt $attempt/$maxAttempts)"
+        } else {
+          lastErrorMsg = "${plan.managerName} exited with code $lastExitCode (attempt $attempt/$maxAttempts)"
+        }
+      } catch (e: Exception) {
+        lastExitCode = -1
+        lastErrorMsg = "Failed starting ${plan.managerName}: ${e.message}"
+        onLogLine("ERROR: $lastErrorMsg")
+        logBuffer.appendLine("ERROR: $lastErrorMsg")
+        AppLogger.error("Desktop", lastErrorMsg, e)
       }
-      val finished = proc.waitFor(10, TimeUnit.MINUTES)
-      val code = if (finished) proc.exitValue() else -1
-      if (!finished) {
-        proc.destroyForcibly()
-        "Timed out installing desktop packages inside ${env.name}"
-      } else if (code != 0) {
-        val tail = tailLines.joinToString("\n").takeLast(400)
-        "Desktop package install failed (exit=$code):\n$tail"
-      } else {
-        null
+
+      if (attempt < maxAttempts) {
+        onLogLine("Retrying in 2 seconds...")
+        delay(2000L)
       }
-    } catch (e: Exception) {
-      "Failed running desktop setup: ${e.message}"
     }
+
+    val fullText = logBuffer.toString()
+    val looksLikeDnsOrNetwork =
+      lastExitCode == 4 ||
+        fullText.contains("DNS", ignoreCase = true) ||
+        fullText.contains("temporary error", ignoreCase = true) ||
+        fullText.contains("network", ignoreCase = true) ||
+        fullText.contains("could not resolve", ignoreCase = true)
+
+    val finalMessage =
+      if (lastExitCode == 4) {
+        "Network/DNS problem during ${plan.managerName} package install (exit=4). Tap Retry or run Network Test in Settings."
+      } else if (looksLikeDnsOrNetwork) {
+        "Network/DNS problem during ${plan.managerName} package install (exit=$lastExitCode). Tap Retry or check connectivity."
+      } else {
+        "Desktop package installation failed after $maxAttempts attempts (exit=$lastExitCode)."
+      }
+
+    return DesktopInstallOutcome(
+      success = false,
+      exitCode = lastExitCode,
+      isNetworkDnsError = looksLikeDnsOrNetwork || lastExitCode == 4,
+      errorMessage = finalMessage,
+      fullLog = fullText.takeLast(6000),
+    )
   }
+
+  private data class VncSpawnOutcome(
+    val process: Process? = null,
+    val errorMessage: String? = null,
+  )
 
   private fun startVncAndNovncProcesses(
     repo: EnvironmentRepository,
@@ -295,8 +463,14 @@ class VncDesktopLauncher(private val context: Context) {
     vncPort: Int,
     novncPort: Int,
     geometry: String,
-  ): String? {
+  ): VncSpawnOutcome {
     stopDesktop(env.id)
+
+    val rootfs = repo.rootfsDir(env.id)
+    val envBase = rootfs.parentFile ?: return VncSpawnOutcome(errorMessage = "Missing environment directory")
+    val tmpDir = File(envBase, "tmp").apply { mkdirs() }
+    val prootStdoutLog = File(tmpDir, "proot_vnc_${displayNum}.log")
+    runCatching { prootStdoutLog.delete() }
 
     val deStartCmd =
       when (desktop) {
@@ -320,15 +494,30 @@ fi
 $deStartCmd
 EOF
       chmod +x "${'$'}HOME/.vnc/xstartup"
-      XVNC_BIN=$(command -v Xtigervnc || command -v Xvnc)
-      "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost yes -SecurityTypes None -geometry $geometry -depth 24 >/tmp/xvnc_${displayNum}.log 2>&1 &
+      XVNC_BIN=$(command -v Xtigervnc || command -v Xvnc || true)
+      if [ -z "${'$'}XVNC_BIN" ]; then
+        echo "ERROR: Xtigervnc / Xvnc binary not found in PATH" > /tmp/xvnc_${displayNum}.log
+        exit 127
+      fi
+      "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -interface 127.0.0.1 -SecurityTypes None -geometry $geometry -depth 24 >/tmp/xvnc_${displayNum}.log 2>&1 &
       XVNC_PID=${'$'}!
       echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
       sleep 1
+      if ! kill -0 "${'$'}XVNC_PID" 2>/dev/null; then
+        "${'$'}XVNC_BIN" :$displayNum -rfbport $vncPort -localhost -SecurityTypes None -geometry $geometry -depth 24 >>/tmp/xvnc_${displayNum}.log 2>&1 &
+        XVNC_PID=${'$'}!
+        echo "${'$'}XVNC_PID" > /run/yas-pids/${PidFileManager.PID_VNC}
+        sleep 1
+      fi
       DISPLAY=:$displayNum "${'$'}HOME/.vnc/xstartup" >/tmp/de_${displayNum}.log 2>&1 &
       NOVNC_WEB=/usr/share/novnc
       [ -d /usr/share/webapps/novnc ] && NOVNC_WEB=/usr/share/webapps/novnc
-      exec websockify --web "${'$'}NOVNC_WEB" 127.0.0.1:$novncPort 127.0.0.1:$vncPort >/tmp/websockify_${displayNum}.log 2>&1
+      WEBSOCKIFY_BIN=$(command -v websockify || true)
+      if [ -z "${'$'}WEBSOCKIFY_BIN" ]; then
+        echo "ERROR: websockify binary not found in PATH" > /tmp/websockify_${displayNum}.log
+        exit 127
+      fi
+      exec "${'$'}WEBSOCKIFY_BIN" --web "${'$'}NOVNC_WEB" 127.0.0.1:$novncPort 127.0.0.1:$vncPort >/tmp/websockify_${displayNum}.log 2>&1
       """.trimIndent()
 
     return try {
@@ -341,18 +530,82 @@ EOF
           env = env,
           settings = settings,
           preferredShell = "/bin/sh",
-          guestCommand = listOf("/bin/sh", "-c", wrappedScript),
+          guestCommand = ProotCommandBuilder.buildShellScriptCommand(rootfs, wrappedScript),
           displayPort = displayNum,
+          cacheDir = appContext.cacheDir,
         )
+      ProotCommandBuilder.logPreLaunchDiagnostics("Desktop", spec, ready)
+      ResilientHttp.logRuntimeDnsCheck(Sanitizer.sanitizeDnsServers(settings.dnsServers))
+
       val pb = ProcessBuilder(spec.argv)
       pb.directory(spec.workingDir)
       pb.redirectErrorStream(true)
       pb.environment().putAll(spec.envMap)
-      pb.start()
-      null
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        pb.redirectOutput(prootStdoutLog)
+      }
+      val process = pb.start()
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        Thread(
+          {
+            runCatching {
+              process.inputStream.use { input ->
+                prootStdoutLog.outputStream().use { output ->
+                  input.copyTo(output)
+                }
+              }
+            }
+          },
+          "vnc-proot-log-drain",
+        ).apply {
+          isDaemon = true
+          start()
+        }
+      }
+      VncSpawnOutcome(process = process)
     } catch (e: IOException) {
-      "Failed starting VNC/noVNC: ${e.message}"
+      VncSpawnOutcome(errorMessage = "Failed starting VNC/noVNC: ${e.message}")
     }
+  }
+
+  private fun Process.isProcessAlive(): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      isAlive
+    } else {
+      runCatching {
+        exitValue()
+        false
+      }.getOrDefault(true)
+    }
+
+  private fun Process.destroyProcessForcibly() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      destroyForcibly()
+    } else {
+      destroy()
+    }
+  }
+
+  private fun collectVncLogs(tmpDir: File?, displayNum: Int): String {
+    if (tmpDir == null) return "No temporary log directory available."
+    val candidates =
+      listOf(
+        "proot_vnc_${displayNum}.log" to File(tmpDir, "proot_vnc_${displayNum}.log"),
+        "xvnc_${displayNum}.log" to File(tmpDir, "xvnc_${displayNum}.log"),
+        "websockify_${displayNum}.log" to File(tmpDir, "websockify_${displayNum}.log"),
+        "de_${displayNum}.log" to File(tmpDir, "de_${displayNum}.log"),
+      )
+    val sb = StringBuilder()
+    candidates.forEach { (label, file) ->
+      if (file.exists() && file.length() > 0L) {
+        val text = runCatching { file.readText().trim() }.getOrDefault("")
+        if (text.isNotEmpty()) {
+          sb.appendLine("--- /tmp/$label ---")
+          sb.appendLine(text.takeLast(1200))
+        }
+      }
+    }
+    return sb.toString().trim().ifEmpty { "No output written to /tmp/xvnc_${displayNum}.log or /tmp/websockify_${displayNum}.log." }
   }
 
   private fun resolveGeometry(preset: DesktopResolutionPreset): String =

@@ -30,10 +30,14 @@ data class DesktopUiState(
   val hardwareAcceleration: Boolean = true,
   val isLaunching: Boolean = false,
   val launchProgress: String = "",
+  val installLogLines: List<String> = emptyList(),
+  val pendingInstallPrompt: DesktopLaunchResult.PackagesMissing? = null,
   val isBlockedNotReady: Boolean = false,
   val activeInstallState: RootfsInstallState? = null,
   val missingBinaries: ProotBinaryStatus.Missing? = null,
   val errorMessage: String? = null,
+  val isNetworkDnsError: Boolean = false,
+  val errorDetailLog: String = "",
   val disconnected: Boolean = false,
   val reloadNonce: Int = 0,
   val keyboardTriggerNonce: Int = 0,
@@ -51,6 +55,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
 
   private var boundId: String = ""
   private var launchJob: Job? = null
+  private var lastConfirmInstall: Boolean = false
 
   init {
     viewModelScope.launch {
@@ -68,7 +73,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
         if (_uiState.value.isBlockedNotReady) {
           _uiState.update { it.copy(activeInstallState = installState) }
           if (installState == null && env?.isReady == true && installer.isEnvironmentReady(id)) {
-            launchSession(id)
+            launchSession(id, confirmInstall = false)
           }
         }
       }
@@ -80,13 +85,19 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     if (boundId == environmentId && (_uiState.value.isLaunching || _uiState.value.url.startsWith("http://127.0.0.1:"))) {
       return
     }
-    launchSession(environmentId)
+    launchSession(environmentId, confirmInstall = false)
+  }
+
+  fun confirmDesktopInstall() {
+    val targetId = boundId.ifBlank { _uiState.value.environmentId }
+    if (targetId.isBlank()) return
+    launchSession(targetId, confirmInstall = true)
   }
 
   fun retryLaunch() {
     val targetId = boundId.ifBlank { _uiState.value.environmentId }
     if (targetId.isBlank()) return
-    launchSession(targetId)
+    launchSession(targetId, confirmInstall = lastConfirmInstall)
   }
 
   fun retryInstall() {
@@ -101,8 +112,9 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     installer.cancelInstall(targetId)
   }
 
-  private fun launchSession(environmentId: String) {
+  private fun launchSession(environmentId: String, confirmInstall: Boolean) {
     boundId = environmentId
+    lastConfirmInstall = confirmInstall
     val env = repo.get(environmentId)
     val envName = env?.name ?: environmentId
     val desktopName =
@@ -118,11 +130,15 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
         url = "about:blank",
         statusLabel = "Launching $desktopName / noVNC...",
         isLaunching = true,
-        launchProgress = "Checking PRoot runtime & display configuration...",
+        launchProgress = "Checking PRoot runtime & display packages...",
+        installLogLines = emptyList(),
+        pendingInstallPrompt = null,
         isBlockedNotReady = false,
         activeInstallState = null,
         missingBinaries = null,
         errorMessage = null,
+        isNetworkDnsError = false,
+        errorDetailLog = "",
         disconnected = false,
       )
     }
@@ -130,9 +146,19 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
     launchJob =
       viewModelScope.launch {
         val result =
-          desktopLauncher.launchDesktop(environmentId) { progress ->
-            _uiState.update { it.copy(launchProgress = progress) }
-          }
+          desktopLauncher.launchDesktop(
+            environmentId = environmentId,
+            confirmInstall = confirmInstall,
+            onProgress = { progress ->
+              _uiState.update { it.copy(launchProgress = progress) }
+            },
+            onLogLine = { line ->
+              _uiState.update { current ->
+                val trimmed = (current.installLogLines + line).takeLast(160)
+                current.copy(installLogLines = trimmed)
+              }
+            },
+          )
 
         when (result) {
           is DesktopLaunchResult.Ready -> {
@@ -142,12 +168,31 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
                 url = result.novncUrl,
                 isLaunching = false,
                 launchProgress = "",
+                pendingInstallPrompt = null,
                 isBlockedNotReady = false,
                 activeInstallState = null,
                 missingBinaries = null,
                 errorMessage = null,
+                isNetworkDnsError = false,
+                errorDetailLog = "",
                 disconnected = false,
                 statusLabel = "127.0.0.1:${result.novncPort} • ${result.desktopName} • ${result.geometry}",
+              )
+            }
+          }
+
+          is DesktopLaunchResult.PackagesMissing -> {
+            _uiState.update {
+              it.copy(
+                url = "about:blank",
+                desktopName = result.desktopName,
+                isLaunching = false,
+                launchProgress = "",
+                pendingInstallPrompt = result,
+                isBlockedNotReady = false,
+                missingBinaries = null,
+                errorMessage = null,
+                statusLabel = "Desktop packages required (~${result.estimatedDownloadMb} MB)",
               )
             }
           }
@@ -158,6 +203,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
                 url = "about:blank",
                 isLaunching = false,
                 launchProgress = "",
+                pendingInstallPrompt = null,
                 isBlockedNotReady = false,
                 missingBinaries = result.status,
                 errorMessage = null,
@@ -172,6 +218,7 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
                 url = "about:blank",
                 isLaunching = false,
                 launchProgress = "",
+                pendingInstallPrompt = null,
                 isBlockedNotReady = true,
                 activeInstallState = result.installState,
                 missingBinaries = null,
@@ -192,10 +239,15 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
                 url = "about:blank",
                 isLaunching = false,
                 launchProgress = "",
+                pendingInstallPrompt = null,
                 isBlockedNotReady = false,
                 missingBinaries = null,
                 errorMessage = result.message,
-                statusLabel = "Desktop error",
+                isNetworkDnsError = result.isNetworkDnsError,
+                errorDetailLog = result.detailLog,
+                statusLabel =
+                  if (result.isNetworkDnsError) "Network/DNS problem"
+                  else "Desktop error",
               )
             }
           }
@@ -240,8 +292,10 @@ class DesktopViewModel(application: Application) : AndroidViewModel(application)
         url = "about:blank",
         isLaunching = false,
         launchProgress = "",
+        pendingInstallPrompt = null,
         disconnected = true,
         errorMessage = null,
+        errorDetailLog = "",
         statusLabel = "Disconnected • about:blank",
       )
     }

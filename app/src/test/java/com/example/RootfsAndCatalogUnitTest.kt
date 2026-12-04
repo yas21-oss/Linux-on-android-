@@ -12,17 +12,21 @@ import com.example.runtime.DistroCatalog
 import com.example.runtime.ProotBinaryResolver
 import com.example.runtime.ProotBinaryStatus
 import com.example.runtime.ProotCommandBuilder
+import com.example.runtime.ResilientDns
 import com.example.runtime.RootfsInstaller
 import com.example.runtime.VncDesktopLauncher
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -299,5 +303,215 @@ class RootfsAndCatalogUnitTest {
     assertNull(LinuxBoxRoutes.sanitizeOptionalEnvId("   "))
     assertEquals("env-abc123", LinuxBoxRoutes.sanitizeOptionalEnvId("env-abc123"))
     assertEquals("ai_assistant?envId=env-abc123", LinuxBoxRoutes.aiAssistantRoute("env-abc123"))
+  }
+
+  @Test
+  fun `ResilientDns falls back to DoH when system DNS throws UnknownHostException`() {
+    val failingSystem =
+      object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+          throw UnknownHostException("No system DNS")
+        }
+      }
+    val stubDoh =
+      ResilientDns.NamedDnsResolver(
+        label = "Test DoH",
+        dns =
+          object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> =
+              listOf(InetAddress.getByName("104.18.1.1"))
+          },
+      )
+    val resilient = ResilientDns(systemDns = failingSystem, dohResolversProvider = { listOf(stubDoh) })
+    val outcome = resilient.lookupDetailed("dl-cdn.alpinelinux.org")
+    assertEquals("Test DoH", outcome.source)
+    assertEquals(listOf("104.18.1.1"), outcome.addresses.map { it.hostAddress })
+  }
+
+  @Test
+  fun `downloadFileResumable switches to next mirror after 2 failed attempts`() {
+    runBlocking {
+      val tmpDir = Files.createTempDirectory("mirror-switch-test").toFile()
+      val payload = "alpine-mirror-ok".toByteArray(StandardCharsets.UTF_8)
+      val mirror1Hits = AtomicInteger(0)
+      val mirror2Hits = AtomicInteger(0)
+
+      val mirror1Server = ServerSocket(0)
+      val mirror2Server = ServerSocket(0)
+
+      val t1 =
+        Thread {
+          while (!mirror1Server.isClosed) {
+            val s = runCatching { mirror1Server.accept() }.getOrNull() ?: break
+            mirror1Hits.incrementAndGet()
+            runCatching {
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              while (reader.readLine().let { it != null && it.isNotEmpty() }) {}
+              s.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+              s.getOutputStream().flush()
+              s.close()
+            }
+          }
+        }.apply { isDaemon = true; start() }
+
+      val t2 =
+        Thread {
+          while (!mirror2Server.isClosed) {
+            val s = runCatching { mirror2Server.accept() }.getOrNull() ?: break
+            mirror2Hits.incrementAndGet()
+            runCatching {
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              while (reader.readLine().let { it != null && it.isNotEmpty() }) {}
+              val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+              s.getOutputStream().write(hdr.toByteArray(StandardCharsets.US_ASCII))
+              s.getOutputStream().write(payload)
+              s.getOutputStream().flush()
+              s.close()
+            }
+          }
+        }.apply { isDaemon = true; start() }
+
+      try {
+        val targetFile = File(tmpDir, "alpine.tar.gz")
+        RootfsInstaller.downloadFileResumable(
+          client = OkHttpClient.Builder().build(),
+          environmentId = "alpine-test",
+          url = "http://127.0.0.1:${mirror1Server.localPort}/alpine.tar.gz",
+          targetFile = targetFile,
+          maxAttempts = 4,
+          initialBackoffMs = 20L,
+          maxBackoffMs = 50L,
+          urls =
+            listOf(
+              "http://127.0.0.1:${mirror1Server.localPort}/alpine.tar.gz",
+              "http://127.0.0.1:${mirror2Server.localPort}/alpine.tar.gz",
+            ),
+        )
+        assertTrue(targetFile.exists())
+        assertEquals("alpine-mirror-ok", targetFile.readText())
+        assertEquals(2, mirror1Hits.get())
+        assertEquals(1, mirror2Hits.get())
+      } finally {
+        runCatching { mirror1Server.close() }
+        runCatching { mirror2Server.close() }
+        t1.join(500L)
+        t2.join(500L)
+        tmpDir.deleteRecursively()
+      }
+    }
+  }
+
+  @Test
+  fun `ProotCommandBuilder resolves Alpine shells, replaces resolv_conf symlink, and sets required flags`() {
+    val root = Files.createTempDirectory("alpine-proot-test").toFile()
+    try {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      EnvironmentRepository.init(context)
+      val repo = EnvironmentRepository.get()
+      val env = repo.create(EnvironmentConfig(name = "alpine-box"))
+      val rootfs = repo.rootfsDir(env.id)
+      File(rootfs, "bin").mkdirs()
+      File(rootfs, "etc").mkdirs()
+
+      // Simulate dangling symlink /etc/resolv.conf -> /run/systemd/resolve/stub-resolv.conf
+      val resolv = File(rootfs, "etc/resolv.conf")
+      runCatching { Files.createSymbolicLink(resolv.toPath(), File("/nonexistent/stub-resolv.conf").toPath()) }
+
+      // 1. busybox only -> "busybox sh"
+      File(rootfs, "bin/busybox").writeText("#!/bin/sh\n")
+      assertEquals("busybox sh", ProotCommandBuilder.resolveContainerShell(rootfs, "/bin/bash"))
+
+      // 2. /bin/sh -> /bin/sh precedes busybox
+      File(rootfs, "bin/sh").writeText("#!/bin/sh\n")
+      assertEquals("/bin/sh", ProotCommandBuilder.resolveContainerShell(rootfs, "/bin/bash"))
+
+      // 3. /bin/zsh -> /bin/zsh precedes /bin/sh
+      File(rootfs, "bin/zsh").writeText("#!/bin/zsh\n")
+      assertEquals("/bin/zsh", ProotCommandBuilder.resolveContainerShell(rootfs, "/bin/bash"))
+
+      // 4. /bin/bash -> /bin/bash wins
+      File(rootfs, "bin/bash").writeText("#!/bin/bash\n")
+      assertEquals("/bin/bash", ProotCommandBuilder.resolveContainerShell(rootfs, "/bin/bash"))
+
+      val nativeDir = File(root, "nativeLib").apply { mkdirs() }
+      File(nativeDir, "libproot.so").writeText("p")
+      File(nativeDir, "libproot-loader.so").writeText("l")
+      File(nativeDir, "libtalloc.so").writeText("t")
+      File(nativeDir, "libandroid-shmem.so").writeText("s")
+      val ready =
+        ProotBinaryResolver.resolveFromDirectory(nativeDir, listOf("arm64-v8a"))
+          as ProotBinaryStatus.Ready
+      val cacheDir = File(root, "cache").apply { mkdirs() }
+
+      val spec =
+        ProotCommandBuilder.buildSpec(
+          repo = repo,
+          binaryStatus = ready,
+          env = env,
+          settings = EnvironmentSettings(name = env.name, dnsServers = "1.1.1.1, 8.8.8.8"),
+          preferredShell = "/bin/bash",
+          cacheDir = cacheDir,
+        )
+
+      assertFalse(Files.isSymbolicLink(resolv.toPath()))
+      assertTrue(resolv.isFile)
+      assertTrue(resolv.readText().contains("nameserver 1.1.1.1"))
+      assertTrue(resolv.readText().contains("nameserver 8.8.8.8"))
+
+      assertTrue(spec.argv.contains("--link2symlink"))
+      assertTrue(spec.argv.contains("-0"))
+      assertTrue(spec.argv.contains("-r"))
+      assertTrue(spec.argv.contains("/dev"))
+      assertTrue(spec.argv.contains("/proc"))
+      assertTrue(spec.argv.contains("/sys"))
+      assertTrue(spec.argv.contains("/root"))
+      assertEquals("/root", spec.envMap["HOME"])
+      assertEquals("xterm-256color", spec.envMap["TERM"])
+      assertEquals("C.UTF-8", spec.envMap["LANG"])
+      assertTrue(spec.envMap["PROOT_TMP_DIR"].orEmpty().startsWith(cacheDir.absolutePath))
+    } finally {
+      root.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `VncDesktopLauncher prompts confirmation when desktop packages are missing`() {
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      EnvironmentRepository.init(context)
+      val repo = EnvironmentRepository.get()
+      val env = repo.create(EnvironmentConfig(name = "alpine-desktop-check"))
+      val rootfs = repo.rootfsDir(env.id)
+      File(rootfs, "bin").mkdirs()
+      File(rootfs, "sbin").mkdirs()
+      File(rootfs, "bin/sh").writeText("#!/bin/sh\n")
+      File(rootfs, "sbin/apk").writeText("apk")
+      repo.updateInstallStatus(env.id, EnvironmentInstallStatus.READY)
+
+      val nativeDir = context.applicationInfo.nativeLibraryDir?.let(::File)
+      if (nativeDir != null &&
+        ProotBinaryResolver.REQUIRED_PROOT_FILES.all { File(nativeDir, it).exists() }
+      ) {
+        val result =
+          VncDesktopLauncher(context).launchDesktop(
+            environmentId = env.id,
+            confirmInstall = false,
+            onProgress = {},
+          )
+        assertTrue(result is DesktopLaunchResult.PackagesMissing)
+        result as DesktopLaunchResult.PackagesMissing
+        assertEquals("apk", result.packageManager)
+      }
+    }
+  }
+
+  @Test
+  fun `RootfsInstaller cancelInstall is idempotent when idle`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    EnvironmentRepository.init(context)
+    val installer = RootfsInstaller.getInstance(context)
+    repeat(10) {
+      installer.cancelInstall("nonexistent-env-id")
+    }
   }
 }

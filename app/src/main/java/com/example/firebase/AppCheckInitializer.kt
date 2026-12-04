@@ -21,12 +21,17 @@ fun configureAppCheck(context: Context, intent: Intent?) {
     if (FirebaseApp.getApps(context).isEmpty()) {
       FirebaseApp.initializeApp(context)
     }
+    val firebaseApp = FirebaseApp.getApps(context).firstOrNull()
+    if (firebaseApp == null) {
+      Log.i(TAG, "Firebase is not configured in this build; skipping App Check initialization.")
+      return
+    }
 
     if (BuildConfig.DEBUG) {
       val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
 
       if (!debugToken.isNullOrEmpty()) {
-        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val persistenceKey = firebaseApp.persistenceKey
         val prefs =
           context.getSharedPreferences(
             "$DEBUG_STORE_PREFIX$persistenceKey",

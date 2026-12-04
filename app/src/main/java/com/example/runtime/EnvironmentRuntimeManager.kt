@@ -169,7 +169,8 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
 
     return try {
       val startupTrimmed = settings.startupCommand.trim()
-      val shell = ProotCommandBuilder.resolveContainerShell(repo.rootfsDir(safeId), appSettings.defaultShell)
+      val rootfsDir = repo.rootfsDir(safeId)
+      val shell = ProotCommandBuilder.resolveContainerShell(rootfsDir, appSettings.defaultShell)
 
       val bootstrapScript = buildString {
         append("echo $$ > /run/yas-pids/")
@@ -193,8 +194,13 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
           env = env,
           settings = settings,
           preferredShell = shell,
-          guestCommand = listOf("/bin/sh", "-c", bootstrapScript),
+          guestCommand = ProotCommandBuilder.buildShellScriptCommand(rootfsDir, bootstrapScript),
+          cacheDir = appContext.cacheDir,
         )
+      ProotCommandBuilder.logPreLaunchDiagnostics("Runtime", spec, ready)
+      scope.launch {
+        ResilientHttp.logRuntimeDnsCheck(Sanitizer.sanitizeDnsServers(settings.dnsServers))
+      }
 
       val pb = ProcessBuilder(spec.argv)
       pb.directory(spec.workingDir)
@@ -239,9 +245,9 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
 
           val stillHasOtherPids = hasActiveChildPids(safeId)
           if (!stillHasOtherPids) {
+            val tail = outputBuffer.toString().trim().takeLast(320)
             val errorNote =
               if (exitCode != 0 && exitCode != 143 && exitCode != 137) {
-                val tail = outputBuffer.toString().trim().takeLast(320)
                 if (tail.isNotEmpty()) "PRoot exited ($exitCode): $tail" else "PRoot exited with code $exitCode"
               } else {
                 null
@@ -256,7 +262,7 @@ class EnvironmentRuntimeManager private constructor(context: Context) {
                     lastError = errorNote,
                   ))
             }
-            AppLogger.info("Runtime", "PRoot runtime stopped for $safeId (exitCode=$exitCode)")
+            AppLogger.info("Runtime", "PRoot runtime stopped for $safeId (exitCode=$exitCode, output=${tail.ifEmpty { "<empty>" }})")
           }
         }
 

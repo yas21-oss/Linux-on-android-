@@ -124,6 +124,7 @@ data class DistroArchArchive(
   val fileName: String,
   val sha256: String? = null,
   val sizeMb: Int? = null,
+  val fallbackUrls: List<String> = emptyList(),
 )
 
 data class DistroCatalogEntry(
@@ -139,6 +140,7 @@ data class DistroCatalogEntry(
   val baseDiskMb: Int = 900,
   val resolverType: String = "static",
   val resolverParam: String = "",
+  val mirrors: List<String> = emptyList(),
   val supportedArchs: List<String> = listOf("arm64-v8a", "armeabi-v7a", "x86_64"),
   val archives: Map<String, DistroArchArchive> = emptyMap(),
 ) {

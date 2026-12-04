@@ -41,10 +41,12 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -723,6 +725,68 @@ private fun DiagnosticsSettingsCard(
       )
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+      CyberButton(
+        onClick = { viewModel.runNetworkTest() },
+        enabled = !uiState.isRunningNetworkTest,
+        style = CyberButtonStyle.OUTLINED,
+        modifier = Modifier.fillMaxWidth().testTag("settings_network_test_button"),
+      ) {
+        if (uiState.isRunningNetworkTest) {
+          CircularProgressIndicator(
+            modifier = Modifier.size(16.dp),
+            strokeWidth = 2.dp,
+            color = MaterialTheme.colorScheme.primary,
+          )
+        } else {
+          Icon(
+            imageVector = Icons.Outlined.NetworkCheck,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text =
+            if (uiState.isRunningNetworkTest) stringResource(R.string.settings_network_test_running)
+            else stringResource(R.string.settings_network_test_button),
+        )
+      }
+
+      val netSummary = uiState.networkTestSummary
+      if (netSummary != null) {
+        val statusBorder =
+          when (uiState.networkTestSuccess) {
+            true -> MaterialTheme.colorScheme.primary
+            false -> MaterialTheme.colorScheme.error
+            null -> MaterialTheme.colorScheme.outline
+          }
+        Surface(
+          shape = CyberCutShape(8.dp),
+          color = MaterialTheme.colorScheme.surfaceContainerLow,
+          border = BorderStroke(1.dp, statusBorder),
+          modifier = Modifier.fillMaxWidth().testTag("settings_network_test_result"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Text(
+              text = netSummary,
+              style = MaterialTheme.typography.labelMedium,
+              color = statusBorder,
+            )
+            val netDetail = uiState.networkTestDetail
+            if (!netDetail.isNullOrBlank()) {
+              Text(
+                text = netDetail,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+      }
 
       CyberButton(
         onClick = onOpenLogViewer,

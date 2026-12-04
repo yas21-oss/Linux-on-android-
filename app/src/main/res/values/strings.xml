@@ -127,4 +127,7 @@
     <string name="settings_battery_protection_title">Allow Background Downloads</string>
     <string name="settings_battery_protection_granted">Unrestricted background battery enabled</string>
     <string name="settings_battery_protection_prompt">Prevent Android from killing long rootfs installs on low-RAM devices</string>
+    <string name="settings_network_test_title">Network &amp; DNS Test</string>
+    <string name="settings_network_test_button">Network test</string>
+    <string name="settings_network_test_running">Testing DNS &amp; mirror HTTPS…</string>
 </resources>
